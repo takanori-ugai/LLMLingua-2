@@ -1,4 +1,4 @@
-"""Export a trained mBERT compressor for the Kotlin CLI."""
+"""Export a trained mBERT or XLM-RoBERTa compressor for the Kotlin CLI."""
 
 import argparse
 import inspect
@@ -18,7 +18,7 @@ class CompressorLogits(torch.nn.Module):
         super().__init__()
         self.model = model
 
-    def forward(self, input_ids, attention_mask, token_type_ids):
+    def forward(self, input_ids, attention_mask, token_type_ids=None):
         return self.model(
             input_ids=input_ids,
             attention_mask=attention_mask,
@@ -58,15 +58,17 @@ def main():
     class_one = model.config.id2label.get(1, "").lower()
     if class_one in {"discard", "drop", "remove"}:
         parser.error("class 1 must represent preservation")
-    if model.config.model_type != "bert" or model.config.num_labels != 2 or not tokenizer.is_fast:
-        parser.error("a BERT token classifier with two labels and a fast tokenizer is required")
+    if model.config.model_type not in {"bert", "xlm-roberta"} or model.config.num_labels != 2 or not tokenizer.is_fast:
+        parser.error("an mBERT or XLM-RoBERTa token classifier with two labels and a fast tokenizer is required")
 
     if args.official_force_tokens:
         set_seed(42)
         tokenizer.add_special_tokens({"additional_special_tokens": [f"[NEW{i}]" for i in range(100)]})
         model.resize_token_embeddings(len(tokenizer))
 
-    input_names = ["input_ids", "attention_mask", "token_type_ids"]
+    input_names = ["input_ids", "attention_mask"]
+    if model.config.model_type == "bert":
+        input_names.append("token_type_ids")
     example = tokenizer("Example prompt for export.", return_tensors="pt")
     dynamic_axes = {name: {0: "batch", 1: "sequence"} for name in [*input_names, "logits"]}
     # Use the same exporter on older PyTorch releases and releases that default to Dynamo.

@@ -15,6 +15,8 @@ internal class Bert(
     checkpoint: SafeTensorReader,
     trainable: Boolean = true,
 ) {
+    private val roberta = config["model_type"].asString == "xlm-roberta"
+    private val prefix = if (roberta) "roberta" else "bert"
     private val hidden = config["hidden_size"].asLong
     private val heads = config["num_attention_heads"].asLong
     private val headSize = hidden / heads
@@ -32,12 +34,12 @@ internal class Bert(
 
     init {
         require(
-            config["model_type"].asString == "bert" &&
+            (config["model_type"].asString == "bert" || (roberta && !trainable)) &&
                 config["hidden_act"].asString == "gelu" &&
                 (config["position_embedding_type"]?.asString ?: "absolute") == "absolute" &&
                 hidden % heads == 0L &&
                 config["is_decoder"]?.asBoolean != true,
-        ) { "Expected an encoder-only BERT with absolute positions and GELU" }
+        ) { "Expected mBERT or an XLM-RoBERTa checkpoint for inference" }
 
         fun parameter(
             name: String,
@@ -79,12 +81,12 @@ internal class Bert(
             parameter("$name.bias", Shape(hidden))
         }
 
-        parameter("bert.embeddings.word_embeddings.weight", Shape(vocabularySize.toLong(), hidden))
-        parameter("bert.embeddings.position_embeddings.weight", Shape(maxPositions.toLong(), hidden))
-        parameter("bert.embeddings.token_type_embeddings.weight", Shape(config["type_vocab_size"].asLong, hidden))
-        norm("bert.embeddings.LayerNorm")
+        parameter("$prefix.embeddings.word_embeddings.weight", Shape(vocabularySize.toLong(), hidden))
+        parameter("$prefix.embeddings.position_embeddings.weight", Shape(maxPositions.toLong(), hidden))
+        parameter("$prefix.embeddings.token_type_embeddings.weight", Shape(config["type_vocab_size"].asLong, hidden))
+        norm("$prefix.embeddings.LayerNorm")
         for (layer in 0 until layers) {
-            val name = "bert.encoder.layer.$layer"
+            val name = "$prefix.encoder.layer.$layer"
             for (projection in listOf("query", "key", "value")) {
                 dense("$name.attention.self.$projection", hidden, hidden)
             }
@@ -106,13 +108,19 @@ internal class Bert(
         manager.tempAttachAll(*parameters.values.toTypedArray())
         val batch = ids.shape[0]
         val length = ids.shape[1]
-        val position = manager.arange(0, length.toInt(), 1, DataType.INT64)
+        val position =
+            if (roberta) {
+                val valid = ids.neq(padId).toType(DataType.INT64, false)
+                valid.cumSum(1).mul(valid).add(padId)
+            } else {
+                manager.arange(0, length.toInt(), 1, DataType.INT64)
+            }
         val tokenTypes = manager.zeros(Shape(1, 1), DataType.INT64)
         val embeddings =
             embedding("word", ids, Shape(batch, length, hidden))
-                .add(embedding("position", position, Shape(1, length, hidden)))
+                .add(embedding("position", position, Shape(if (roberta) batch else 1, length, hidden)))
                 .add(embedding("token_type", tokenTypes, Shape(1, 1, hidden)))
-        var states = dropout(norm(embeddings, "bert.embeddings.LayerNorm"), hiddenDropout, training)
+        var states = dropout(norm(embeddings, "$prefix.embeddings.LayerNorm"), hiddenDropout, training)
         val attentionMask =
             mask
                 .toType(DataType.FLOAT32, false)
@@ -120,7 +128,7 @@ internal class Bert(
                 .mul(10000f)
                 .reshape(batch, 1, 1, length)
         for (layer in 0 until layers) {
-            val name = "bert.encoder.layer.$layer"
+            val name = "$prefix.encoder.layer.$layer"
             val query = projection(states, "$name.attention.self.query", batch, length)
             val key = projection(states, "$name.attention.self.key", batch, length)
             val value = projection(states, "$name.attention.self.value", batch, length)
@@ -165,7 +173,7 @@ internal class Bert(
         shape: Shape,
     ): NDArray =
         parameters
-            .getValue("bert.embeddings.${name}_embeddings.weight")
+            .getValue("$prefix.embeddings.${name}_embeddings.weight")
             .gatherNd(ids.reshape(1, ids.shape.size()))
             .reshape(shape)
 

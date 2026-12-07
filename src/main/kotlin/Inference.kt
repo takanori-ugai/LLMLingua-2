@@ -24,44 +24,49 @@ internal interface LogitModel : AutoCloseable {
     ): FloatArray
 }
 
-internal class OnnxLogitModel(
-    path: Path,
-) : LogitModel {
-    private val model =
-        Criteria
-            .builder()
-            .setTypes(NDList::class.java, NDList::class.java)
-            .optModelPath(path)
-            .optEngine("OnnxRuntime")
-            .optTranslator(NoopTranslator())
-            .build()
-            .loadModel()
-    private val predictor =
-        try {
-            model.newPredictor()
-        } catch (error: Throwable) {
-            model.use { throw error }
-        }
-
-    override fun predict(
-        ids: LongArray,
-        mask: LongArray,
-    ): FloatArray =
-        model.ndManager.newSubManager().use { scope ->
-            val shape = Shape(1, ids.size.toLong())
-            NDList(
-                scope.create(ids, shape).apply { name = "input_ids" },
-                scope.create(mask, shape).apply { name = "attention_mask" },
-                scope.create(LongArray(ids.size), shape).apply { name = "token_type_ids" },
-            ).use { inputs ->
-                predictor.predict(inputs).use { outputs -> outputs.singletonOrThrow().toFloatArray() }
+internal class OnnxLogitModel
+    @JvmOverloads
+    constructor(
+        path: Path,
+        private val family: TokenizerFamily = TokenizerFamily.BERT,
+    ) : LogitModel {
+        private val model =
+            Criteria
+                .builder()
+                .setTypes(NDList::class.java, NDList::class.java)
+                .optModelPath(path)
+                .optEngine("OnnxRuntime")
+                .optTranslator(NoopTranslator())
+                .build()
+                .loadModel()
+        private val predictor =
+            try {
+                model.newPredictor()
+            } catch (error: Throwable) {
+                model.use { throw error }
             }
-        }
 
-    override fun close() {
-        model.use { predictor.close() }
+        override fun predict(
+            ids: LongArray,
+            mask: LongArray,
+        ): FloatArray =
+            model.ndManager.newSubManager().use { scope ->
+                val shape = Shape(1, ids.size.toLong())
+                NDList(
+                    scope.create(ids, shape).apply { name = "input_ids" },
+                    scope.create(mask, shape).apply { name = "attention_mask" },
+                ).use { inputs ->
+                    if (family == TokenizerFamily.BERT) {
+                        inputs.add(scope.create(LongArray(ids.size), shape).apply { name = "token_type_ids" })
+                    }
+                    predictor.predict(inputs).use { outputs -> outputs.singletonOrThrow().toFloatArray() }
+                }
+            }
+
+        override fun close() {
+            model.use { predictor.close() }
+        }
     }
-}
 
 internal class PyTorchLogitModel(
     path: Path,

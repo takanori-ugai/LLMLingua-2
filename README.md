@@ -1,10 +1,10 @@
-# LLMLingua-2-small (DJL Inference)
+# LLMLingua-2 and LLMLingua-2-small (DJL)
 
-Kotlin inference for the multilingual BERT compressor, called LLMLingua-2-small in the [paper](https://arxiv.org/pdf/2403.12968). It uses [Deep Java Library (DJL)](https://djl.ai/) with ONNX Runtime or the PyTorch engine. The repository also includes training from Microsoft's published MeetingBank distillation pairs.
+Kotlin inference for the XLM-RoBERTa-large and multilingual BERT compressors, called LLMLingua-2 and LLMLingua-2-small in the [paper](https://arxiv.org/pdf/2403.12968), respectively. Both use [Deep Java Library (DJL)](https://djl.ai/) with ONNX Runtime or the PyTorch engine. The repository also includes mBERT training from Microsoft's published MeetingBank distillation pairs.
 
 ## Overview
 
-LLMLingua-2 is a prompt compression technique proposed by Microsoft that uses a BERT-based model to identify and remove less important tokens from prompts while preserving semantic meaning. This implementation provides a JVM-based solution using DJL for inference.
+LLMLingua-2 is a prompt compression technique proposed by Microsoft that uses a multilingual Transformer encoder to identify and remove less important tokens from prompts while preserving semantic meaning. This implementation provides a JVM-based solution using DJL for inference.
 
 ## Requirements
 
@@ -54,11 +54,20 @@ echo "Your long prompt text..." | ./gradlew run --args="--rate 0.5"
 
 ### Run a checkpoint directly with PyTorch
 
-Set `--engine pytorch` to run a trained mBERT checkpoint on CPU. Pass the directory created by `trainKotlin` or the local directory of the published mBERT compressor. It must contain Float32 `model.safetensors`, `config.json`, and `tokenizer.json`. Both engines use the same compression options. The direct path loads the checkpoint in the JVM and does not run Python or export ONNX.
+Set `--engine pytorch` to run a trained mBERT or XLM-RoBERTa checkpoint on CPU. Pass the directory created by `trainKotlin` or a local directory containing a published compressor. It must contain Float32 `model.safetensors`, `config.json`, and `tokenizer.json`. Both engines use the same compression options. The direct path loads the checkpoint in the JVM and does not run Python or export ONNX.
 
 ```bash
 ./gradlew run --args="--engine pytorch --model-path build/kotlin-model --text 'Your prompt here' --rate 0.5"
 ```
+
+### Run LLMLingua-2 (XLM-RoBERTa-large)
+
+```bash
+hf download microsoft/llmlingua-2-xlm-roberta-large-meetingbank --local-dir build/llmlingua2-large
+./gradlew run --args="--engine pytorch --model-path build/llmlingua2-large --text 'Your prompt here' --rate 0.5"
+```
+
+For ONNX, use `python training/export_onnx.py --model build/llmlingua2-large --output-dir build/llmlingua2-large-onnx`, then pass that output directory to `--model-path` with `--engine onnx`. Keep the ONNX graph and its external weight files in the same directory. The large model uses more memory and disk space than mBERT.
 
 ### Options
 
@@ -98,13 +107,13 @@ fun main() {
 
 ## How It Works
 
-1. Tokenize the input with the mBERT tokenizer and divide long inputs at word boundaries. Each model input includes `[CLS]` and `[SEP]`.
+1. Tokenize the input with the checkpoint tokenizer and divide long inputs at word boundaries. Each model input includes `[CLS]` and `[SEP]` for mBERT or `<s>` and `</s>` for XLM-RoBERTa. The paper-style mode also uses Unicode boundaries for XLM-R text without whitespace.
 2. Estimate the probability of retaining each subword and average the probabilities within each word.
 3. Keep the highest-scoring `floor((1 - rate) × wordCount)` words across the entire input. Ties favor earlier words. The output preserves the source order and spelling.
 
-A removal rate of `0` returns the input verbatim. Punctuation follows the mBERT tokenizer's word boundaries. Explicit preservation options take priority over the word budget. The CLI and API report counts in mBERT WordPieces.
+A removal rate of `0` returns the input verbatim. Explicit preservation options take priority over the word budget. The CLI and API report counts in the model’s subword tokens.
 
-`--official-budget` follows the Microsoft Python compressor's mBERT path for a single prompt. It splits the WordPieces at the last period within the chunk window when possible, decodes and retokenizes each chunk for scoring, and applies the per-chunk percentile weighted by GPT-3.5 token count. It decodes each compressed chunk with WordPiece cleanup and concatenates the chunks directly. This also normalizes the input at removal rate `0`. The CLI reports GPT-3.5 token retention in this mode. `--rate` still specifies the fraction to remove, so Python `rate=0.8` corresponds to `--rate 0.2 --official-budget`.
+`--official-budget` uses the Microsoft Python compressor's selection strategy for a single prompt. It splits the subword tokens at the last period within the chunk window when possible, decodes and retokenizes each chunk for scoring, and applies the per-chunk percentile weighted by GPT-3.5 token count. It uses WordPiece cleanup for mBERT and SentencePiece spacing for XLM-RoBERTa, then concatenates the chunks directly. This also normalizes the input at removal rate `0`. The CLI reports GPT-3.5 token retention in this mode. `--rate` still specifies the fraction to remove, so Python `rate=0.8` corresponds to `--rate 0.2 --official-budget`.
 
 To preserve a newline or another literal that does not tokenize to exactly one WordPiece in official mode, the tokenizer and model must include the official `[NEW0]`–`[NEW99]` placeholders. For ONNX, add `--official-force-tokens` when exporting. For direct inference, use a checkpoint that already includes the placeholders and their embeddings. Use the same order of `--force-token` options as the Python `force_tokens` list.
 

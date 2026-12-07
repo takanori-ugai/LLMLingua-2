@@ -1,9 +1,23 @@
 package org.example
 
 import ai.djl.huggingface.tokenizers.Encoding
+import java.text.BreakIterator
+import java.util.Locale
 
 internal const val MAX_SEQUENCE_LENGTH = 512
 internal const val MAX_CONTENT_TOKENS = MAX_SEQUENCE_LENGTH - 2
+
+internal enum class TokenizerFamily(
+    val specialTokens: Set<String>,
+    val padId: Long,
+) {
+    BERT(setOf("[CLS]", "[SEP]", "[PAD]", "[MASK]", "[UNK]"), 0),
+    XLM_ROBERTA(setOf("<s>", "</s>", "<pad>", "<mask>", "<unk>"), 1),
+}
+
+private const val ASCII_PUNCTUATION = "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~"
+
+internal fun startsSentencePieceWord(token: String): Boolean = token.startsWith('▁') || (token.length == 1 && token[0] in ASCII_PUNCTUATION)
 
 internal data class TextSpan(
     val start: Int,
@@ -21,6 +35,7 @@ internal data class Word(
 internal fun bertWords(
     text: String,
     encoding: Encoding,
+    family: TokenizerFamily = TokenizerFamily.BERT,
 ): List<Word> {
     // DJL reports offsets in Unicode code points; String indices use UTF-16.
     val offsets = IntArray(text.codePointCount(0, text.length) + 1)
@@ -29,12 +44,46 @@ internal fun bertWords(
         offsets[index] = previous + Character.charCount(text.codePointAt(previous))
     }
     val words = mutableListOf<Word>()
+    // Metaspace marks whitespace. Unicode word boundaries also handle unspaced text.
+    val boundaries =
+        if (family == TokenizerFamily.XLM_ROBERTA) {
+            val iterator = BreakIterator.getWordInstance(Locale.ROOT).apply { setText(text) }
+            BooleanArray(text.length + 1).apply {
+                var boundary = iterator.first()
+                while (boundary != BreakIterator.DONE) {
+                    this[boundary] = true
+                    boundary = iterator.next()
+                }
+            }
+        } else {
+            null
+        }
     for (index in encoding.ids.indices) {
         val span = encoding.charTokenSpans[index] ?: continue
-        val source = TextSpan(offsets[span.start], offsets[span.end])
-        if (words.isNotEmpty() && encoding.wordIds[index] == encoding.wordIds[index - 1]) {
+        val start = offsets[span.start]
+        val end = offsets[span.end]
+        val trimmedStart =
+            if (family == TokenizerFamily.XLM_ROBERTA) {
+                (start until end).firstOrNull { !text[it].isWhitespace() } ?: end
+            } else {
+                start
+            }
+        val source = TextSpan(trimmedStart, end)
+        val continues =
+            when (family) {
+                TokenizerFamily.BERT -> {
+                    index > 0 && encoding.wordIds[index] == encoding.wordIds[index - 1]
+                }
+
+                TokenizerFamily.XLM_ROBERTA -> {
+                    (!startsSentencePieceWord(encoding.tokens[index]) && boundaries?.get(source.start) != true) ||
+                        (index > 0 && encoding.tokens[index - 1] == "▁")
+                }
+            }
+        if (words.isNotEmpty() && continues && words.last().tokenCount < MAX_CONTENT_TOKENS) {
             val word = words.last()
-            words[words.lastIndex] = Word(word.firstToken, index + 1, TextSpan(word.source.start, source.end))
+            words[words.lastIndex] =
+                Word(word.firstToken, index + 1, TextSpan(minOf(word.source.start, source.start), maxOf(word.source.end, source.end)))
         } else {
             words += Word(index, index + 1, source)
         }
@@ -56,7 +105,10 @@ internal fun bertChunkRanges(
                 val previous = words[end++].source
                 if (end < words.size) {
                     val next = words[end].source
-                    if (text[previous.end - 1] in CHUNK_END_TOKENS || '\n' in text.substring(previous.end, next.start)) {
+                    if (
+                        (previous.end > previous.start && text[previous.end - 1] in CHUNK_END_TOKENS) ||
+                        (next.start > previous.end && '\n' in text.substring(previous.end, next.start))
+                    ) {
                         sentenceEnd = end
                     }
                 }

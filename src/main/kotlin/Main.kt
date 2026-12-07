@@ -52,8 +52,9 @@ fun main(args: Array<String>) {
             val compressed = gptTokenizer.countTokensOrdinary(result.compressedText)
             System.err.println("GPT-3.5 token retention: ${formatRatio(compressed, original)} ($compressed/$original tokens kept)")
         }
+        val subword = if (compressor.family == TokenizerFamily.BERT) "WordPiece" else "SentencePiece"
         System.err.println(
-            "WordPiece retention: ${formatRatio(result.compressedTokenCount, result.originalTokenCount)} " +
+            "$subword retention: ${formatRatio(result.compressedTokenCount, result.originalTokenCount)} " +
                 "(${result.compressedTokenCount}/${result.originalTokenCount} tokens kept)",
         )
     }
@@ -75,10 +76,12 @@ class Llmlingua2Compressor
                 modelPath.resolve("tokenizer.json"),
                 mapOf("truncation" to "false", "padding" to "false"),
             )
+        internal val family =
+            if (tokenizer.encode("").tokens.firstOrNull() == "<s>") TokenizerFamily.XLM_ROBERTA else TokenizerFamily.BERT
         private val predictor =
             try {
                 when (engine) {
-                    InferenceEngine.ONNX -> OnnxLogitModel(modelPath)
+                    InferenceEngine.ONNX -> OnnxLogitModel(modelPath, family)
                     InferenceEngine.PYTORCH -> PyTorchLogitModel(modelPath)
                 }
             } catch (error: Throwable) {
@@ -105,7 +108,7 @@ class Llmlingua2Compressor
 
             val encoding = tokenizer.encode(text)
             val ids = encoding.ids
-            val words = bertWords(text, encoding)
+            val words = bertWords(text, encoding, family)
             val originalTokenCount = words.sumOf { it.tokenCount }
             if (reduceRate == 0.0) {
                 return CompressionResult(text, originalTokenCount, originalTokenCount)
@@ -212,7 +215,7 @@ class Llmlingua2Compressor
                         if (start + MAX_CONTENT_TOKENS < tokens.size) {
                             end = (end downTo start + 1).firstOrNull { tokens[it] in chunkEnds } ?: end
                         }
-                        val chunk = decodeWordPieces(tokens.slice(start..end))
+                        val chunk = decodeModelTokens(tokens.slice(start..end))
                         val output =
                             if (reduceRate == 0.0) {
                                 originals.entries.fold(chunk) { current, (placeholder, literal) -> current.replace(placeholder, literal) }
@@ -239,14 +242,14 @@ class Llmlingua2Compressor
         ): String {
             val encoding = tokenizer.encode(chunk)
             val size = minOf(MAX_SEQUENCE_LENGTH, encoding.ids.size)
-            val ids = encoding.ids.copyOf(MAX_SEQUENCE_LENGTH)
-            val mask = LongArray(MAX_SEQUENCE_LENGTH) { if (it < size && ids[it] != 0L) 1L else 0L }
+            val ids = LongArray(MAX_SEQUENCE_LENGTH) { if (it < size) encoding.ids[it] else family.padId }
+            val mask = LongArray(MAX_SEQUENCE_LENGTH) { if (ids[it] != family.padId) 1L else 0L }
             val logits = predict(ids, mask)
             val words = mutableListOf<OfficialWord>()
             for (index in 0 until size) {
                 val token = encoding.tokens[index]
-                if (token in BERT_SPECIAL_TOKENS) continue
-                val pure = token.trimStart('#')
+                if (token in family.specialTokens) continue
+                val pure = if (family == TokenizerFamily.BERT) token.trimStart('#') else token.trimStart('▁')
                 val forced = pure in forceTokens || pure in originals
                 val probability =
                     if (forced ||
@@ -256,7 +259,9 @@ class Llmlingua2Compressor
                     } else {
                         keepProbability(logits, index).toFloat().toDouble()
                     }
-                if (words.isEmpty() || forced || !token.startsWith("##")) {
+                val startsWord =
+                    if (family == TokenizerFamily.BERT) !token.startsWith("##") else startsSentencePieceWord(token)
+                if (words.isEmpty() || forced || startsWord) {
                     words += OfficialWord(originals[token] ?: token, mutableListOf(probability))
                 } else {
                     words.last().text += pure
@@ -277,7 +282,7 @@ class Llmlingua2Compressor
             val lower = position.toInt()
             val upper = kotlin.math.ceil(position).toInt()
             val threshold = weightedScores[lower] + (weightedScores[upper] - weightedScores[lower]) * (position - lower)
-            return decodeWordPieces(
+            return decodeModelTokens(
                 words.mapIndexedNotNull { index, word ->
                     val score = scores[index]
                     word.text.takeIf { score > threshold || (threshold == 1.0 && score == threshold) }
@@ -285,8 +290,11 @@ class Llmlingua2Compressor
             )
         }
 
-        private fun decodeWordPieces(tokens: List<String>): String =
-            buildString {
+        private fun decodeModelTokens(tokens: List<String>): String {
+            if (family == TokenizerFamily.XLM_ROBERTA) {
+                return tokens.joinToString("").removePrefix("▁").replace('▁', ' ')
+            }
+            return buildString {
                 for ((index, token) in tokens.withIndex()) {
                     val piece =
                         when {
@@ -297,6 +305,7 @@ class Llmlingua2Compressor
                     append(WORDPIECE_CLEANUP.entries.fold(piece) { current, (from, to) -> current.replace(from, to) })
                 }
             }
+        }
 
         private fun render(
             text: String,
@@ -482,8 +491,6 @@ private fun printUsageAndExit(): Nothing {
 }
 
 private val gptTokenizer by lazy { Encodings.newLazyEncodingRegistry().getEncoding(EncodingType.CL100K_BASE) }
-
-private val BERT_SPECIAL_TOKENS = setOf("[CLS]", "[SEP]", "[PAD]", "[MASK]", "[UNK]")
 
 // Matches the Hugging Face WordPiece decoder used by BertTokenizerFast.
 private val WORDPIECE_CLEANUP =
