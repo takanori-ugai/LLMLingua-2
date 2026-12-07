@@ -2,23 +2,18 @@ package org.example
 
 import ai.djl.ModelException
 import ai.djl.huggingface.tokenizers.HuggingFaceTokenizer
-import ai.djl.inference.Predictor
-import ai.djl.ndarray.NDList
-import ai.djl.repository.zoo.Criteria
-import ai.djl.repository.zoo.ZooModel
-import ai.djl.translate.NoopTranslator
-import ai.djl.util.Platform
+import com.knuddels.jtokkit.Encodings
+import com.knuddels.jtokkit.api.EncodingType
 import java.io.IOException
-import java.nio.file.Files
+import java.math.BigDecimal
+import java.math.RoundingMode
 import java.nio.file.Path
 import java.nio.file.Paths
-import java.nio.file.StandardCopyOption
 import kotlin.math.exp
 import kotlin.math.max
 
 private const val DEFAULT_MODEL_DIR = "llmlingua2_onnx"
-private const val MAX_SEQUENCE_LENGTH = 512
-private const val MAX_CONTENT_TOKENS = MAX_SEQUENCE_LENGTH - 2
+private const val DEFAULT_PYTORCH_DIR = "llmlingua2_pytorch"
 
 /**
  * Runs the LLMLingua-2 prompt compressor as a command-line application.
@@ -32,7 +27,7 @@ private const val MAX_CONTENT_TOKENS = MAX_SEQUENCE_LENGTH - 2
 @Throws(IOException::class, ModelException::class)
 fun main(args: Array<String>) {
     val cli = CliArgs.parse(args)
-    val text = cli.text ?: generateSequence(::readLine).joinToString("\n").trim()
+    val text = cli.text ?: System.`in`.bufferedReader().readText()
 
     require(text.isNotBlank()) {
         "Provide input text with --text or via stdin."
@@ -41,313 +36,294 @@ fun main(args: Array<String>) {
         "--rate must be between 0.0 and 1.0."
     }
 
-    configureTokenizersNativeLibrary()
-
-    Llmlingua2Compressor(cli.modelPath).use { compressor ->
+    Llmlingua2Compressor(cli.modelPath, cli.engine).use { compressor ->
         val result =
             compressor.compress(
                 text = text,
                 reduceRate = cli.rate,
                 forceTokens = cli.forceTokens,
                 forceReserveDigits = cli.forceReserveDigits,
+                officialBudget = cli.officialBudget,
             )
 
         println(result.compressedText)
+        if (cli.officialBudget) {
+            val original = gptTokenizer.countTokensOrdinary(text)
+            val compressed = gptTokenizer.countTokensOrdinary(result.compressedText)
+            System.err.println("GPT-3.5 token retention: ${formatRatio(compressed, original)} ($compressed/$original tokens kept)")
+        }
         System.err.println(
-            "Compression ratio: ${formatRatio(result.compressedTokenCount, result.originalTokenCount)} " +
+            "WordPiece retention: ${formatRatio(result.compressedTokenCount, result.originalTokenCount)} " +
                 "(${result.compressedTokenCount}/${result.originalTokenCount} tokens kept)",
         )
     }
 }
 
 /**
- * Compresses prompt text with an ONNX-exported LLMLingua-2 model directory.
+ * Compresses prompts using an ONNX export or a trained mBERT checkpoint.
  *
- * The model directory must contain `model.onnx` and `tokenizer.json`.
- *
- * @param modelPath path to the exported model directory
+ * Both formats require tokenizer.json. PyTorch also requires config.json and model.safetensors.
  */
-class Llmlingua2Compressor(
-    modelPath: Path,
-) : AutoCloseable {
-    private val tokenizer = HuggingFaceTokenizer.newInstance(modelPath.resolve("tokenizer.json"))
-    private val model: ZooModel<NDList, NDList>
-    private val predictor: Predictor<NDList, NDList>
-
-    init {
-        configureTokenizersNativeLibrary()
-
-        val criteria =
-            Criteria
-                .builder()
-                .setTypes(NDList::class.java, NDList::class.java)
-                .optModelPath(modelPath)
-                .optEngine("OnnxRuntime")
-                .optTranslator(NoopTranslator())
-                .build()
-
-        model = criteria.loadModel()
-        predictor = model.newPredictor()
-    }
-
-    /**
-     * Compresses input text by removing lower-importance tokens.
-     *
-     * @param text source text to compress
-     * @param reduceRate fraction of tokens to remove, from `0.0` to `1.0`
-     * @param forceTokens tokens that must always be preserved
-     * @param forceReserveDigits whether tokens containing digits must always be preserved
-     * @return the compressed text and token counts for the operation
-     */
-    fun compress(
-        text: String,
-        reduceRate: Double,
-        forceTokens: Set<String>,
-        forceReserveDigits: Boolean,
-    ): CompressionResult {
-        val chunks = chunkText(text)
-        if (chunks.isEmpty()) {
-            return CompressionResult("", 0, 0)
-        }
-
-        val compressedChunks =
-            chunks.map {
-                compressChunk(
-                    chunk = it,
-                    reduceRate = reduceRate,
-                    forceTokens = forceTokens,
-                    forceReserveDigits = forceReserveDigits,
-                )
-            }
-
-        val compressedText =
-            compressedChunks
-                .map { it.text.trim() }
-                .filter { it.isNotEmpty() }
-                .joinToString("\n\n")
-                .trim()
-
-        return CompressionResult(
-            compressedText = compressedText,
-            originalTokenCount = compressedChunks.sumOf { it.originalTokenCount },
-            compressedTokenCount = compressedChunks.sumOf { it.compressedTokenCount },
-        )
-    }
-
-    /** Releases tokenizer and model resources held by this compressor instance. */
-    override fun close() {
-        predictor.close()
-        model.close()
-        tokenizer.close()
-    }
-
-    private fun compressChunk(
-        chunk: String,
-        reduceRate: Double,
-        forceTokens: Set<String>,
-        forceReserveDigits: Boolean,
-    ): ChunkCompressionResult {
-        val encoding = tokenizer.encode(chunk)
-        val ids = stripBoundarySpecialTokens(encoding.ids)
-        val tokens = stripBoundarySpecialTokens(encoding.tokens.toList())
-
-        if (ids.isEmpty() || tokens.isEmpty()) {
-            return ChunkCompressionResult("", 0, 0)
-        }
-
-        val logits = predict(ids)
-        val words = aggregateWords(ids, tokens, logits, forceTokens, forceReserveDigits)
-        if (words.isEmpty()) {
-            return ChunkCompressionResult("", ids.size, 0)
-        }
-
-        val threshold = probabilityThreshold(words, reduceRate)
-        val keptTokenIds =
-            words
-                .filter { shouldKeep(it, threshold) }
-                .flatMap { it.tokenIds }
-
-        val compressedText =
-            if (keptTokenIds.isEmpty()) {
-                ""
-            } else {
-                tokenizer.decode(keptTokenIds.toLongArray()).trim()
-            }
-
-        return ChunkCompressionResult(
-            text = compressedText,
-            originalTokenCount = ids.size,
-            compressedTokenCount = keptTokenIds.size,
-        )
-    }
-
-    private fun predict(ids: LongArray): FloatArray {
-        val inputIds = ids.to2d()
-        val attentionMask = LongArray(ids.size) { 1L }.to2d()
-        val tokenTypeIds = LongArray(ids.size).to2d()
-
-        val manager = model.ndManager.newSubManager()
-        try {
-            val inputs = NDList()
-            inputs.add(manager.create(inputIds).apply { name = "input_ids" })
-            inputs.add(manager.create(attentionMask).apply { name = "attention_mask" })
-            inputs.add(manager.create(tokenTypeIds).apply { name = "token_type_ids" })
-
-            val outputs = predictor.predict(inputs)
+class Llmlingua2Compressor
+    @JvmOverloads
+    constructor(
+        modelPath: Path,
+        engine: InferenceEngine = InferenceEngine.ONNX,
+    ) : AutoCloseable {
+        private val tokenizer =
+            HuggingFaceTokenizer.newInstance(
+                modelPath.resolve("tokenizer.json"),
+                mapOf("truncation" to "false", "padding" to "false"),
+            )
+        private val predictor =
             try {
-                return outputs.singletonOrThrow().toFloatArray()
-            } finally {
-                outputs.close()
-                inputs.close()
-            }
-        } finally {
-            manager.close()
-        }
-    }
-
-    private fun aggregateWords(
-        ids: LongArray,
-        tokens: List<String>,
-        logits: FloatArray,
-        forceTokens: Set<String>,
-        forceReserveDigits: Boolean,
-    ): List<ScoredWord> {
-        val words = mutableListOf<ScoredWordBuilder>()
-
-        for (index in tokens.indices) {
-            val token = tokens[index]
-            if (token in SPECIAL_TOKENS) {
-                continue
-            }
-
-            val keepProb = keepProbability(logits, index)
-            val cleaned = cleanWordPiece(token)
-            val startsWord = words.isEmpty() || isWordStart(token) || cleaned in forceTokens
-
-            if (startsWord) {
-                words +=
-                    ScoredWordBuilder(
-                        text = cleaned,
-                        tokenIds = mutableListOf(ids[index]),
-                        keepProbabilities = mutableListOf(keepProb),
-                    )
-            } else {
-                val current = words.last()
-                current.text += cleaned
-                current.tokenIds += ids[index]
-                current.keepProbabilities += keepProb
-            }
-        }
-
-        return words.map { builder ->
-            val forced = builder.text in forceTokens || (forceReserveDigits && builder.text.any(Char::isDigit))
-            val score =
-                if (forced) {
-                    1.0
-                } else {
-                    builder.keepProbabilities.maxOrNull() ?: 0.0
+                when (engine) {
+                    InferenceEngine.ONNX -> OnnxLogitModel(modelPath)
+                    InferenceEngine.PYTORCH -> PyTorchLogitModel(modelPath)
                 }
+            } catch (error: Throwable) {
+                tokenizer.use { throw error }
+            }
 
-            ScoredWord(
-                text = builder.text,
-                tokenIds = builder.tokenIds.toList(),
-                keepProbability = score,
-                tokenCount = builder.tokenIds.size,
+        /**
+         * Keeps the highest-scoring words across the entire prompt, in input order.
+         * The word budget is rounded down. Explicitly protected words count toward
+         * the budget and may exceed it if there are more protected words than slots.
+         */
+        @JvmOverloads
+        fun compress(
+            text: String,
+            reduceRate: Double,
+            forceTokens: Set<String>,
+            forceReserveDigits: Boolean,
+            officialBudget: Boolean = false,
+        ): CompressionResult {
+            require(reduceRate in 0.0..1.0) { "reduceRate must be between 0.0 and 1.0." }
+
+            // Python takes a keep rate, then subtracts it before computing the integer percentile.
+            if (officialBudget) return compressOfficial(text, 1.0 - (1.0 - reduceRate), forceTokens, forceReserveDigits)
+
+            val encoding = tokenizer.encode(text)
+            val ids = encoding.ids
+            val words = bertWords(text, encoding)
+            val originalTokenCount = words.sumOf { it.tokenCount }
+            if (reduceRate == 0.0) {
+                return CompressionResult(text, originalTokenCount, originalTokenCount)
+            }
+
+            val protectedSpans =
+                forceTokens.filter { it.isNotEmpty() }.flatMap { literal ->
+                    sequence {
+                        var start = text.indexOf(literal)
+                        while (start >= 0) {
+                            yield(TextSpan(start, start + literal.length))
+                            start = text.indexOf(literal, start + literal.length)
+                        }
+                    }.toList()
+                }
+            val protectedWords =
+                words.indices
+                    .filter { index ->
+                        val source = words[index].source
+                        (forceReserveDigits && text.substring(source.start, source.end).any(Char::isDigit)) ||
+                            protectedSpans.any { it.start < source.end && source.start < it.end }
+                    }.toSet()
+            val removedWordCount =
+                BigDecimal
+                    .valueOf(reduceRate)
+                    .multiply(BigDecimal.valueOf(words.size.toLong()))
+                    .setScale(0, RoundingMode.CEILING)
+                    .intValueExact()
+            val remainingBudget = words.size - removedWordCount - protectedWords.size
+            val selected =
+                if (remainingBudget <= 0) {
+                    protectedWords
+                } else {
+                    val scores = scoreWords(text, ids, words)
+                    protectedWords +
+                        words.indices
+                            .filter { it !in protectedWords }
+                            .sortedByDescending { scores[it] }
+                            .take(remainingBudget)
+                }
+            val keptWords = words.filterIndexed { index, _ -> index in selected }
+            return CompressionResult(
+                render(text, keptWords.map { it.source } + protectedSpans),
+                originalTokenCount,
+                keptWords.sumOf { it.tokenCount },
             )
         }
-    }
 
-    private fun probabilityThreshold(
-        words: List<ScoredWord>,
-        reduceRate: Double,
-    ): Double {
-        if (reduceRate <= 0.0) {
-            return Double.NEGATIVE_INFINITY
-        }
-        if (reduceRate >= 1.0) {
-            return Double.POSITIVE_INFINITY
+        private fun scoreWords(
+            text: String,
+            ids: LongArray,
+            words: List<Word>,
+        ): DoubleArray {
+            val scores = DoubleArray(words.size)
+            // Read the model's boundary token IDs from its tokenizer template.
+            val cls = ids.first()
+            val sep = ids.last()
+            for (range in bertChunkRanges(text, words)) {
+                val firstToken = words[range.first].firstToken
+                val content = ids.copyOfRange(firstToken, words[range.last].endToken)
+                val logits = predict(longArrayOf(cls) + content + longArrayOf(sep))
+                for (index in range) {
+                    val word = words[index]
+                    scores[index] =
+                        (word.firstToken until word.endToken).sumOf { token ->
+                            keepProbability(logits, token - firstToken + 1)
+                        } / word.tokenCount
+                }
+            }
+            return scores
         }
 
-        val expanded =
-            buildList {
-                words.forEach { word ->
-                    repeat(word.tokenCount) {
-                        add(word.keepProbability)
+        private fun compressOfficial(
+            text: String,
+            reduceRate: Double,
+            forceTokens: Set<String>,
+            forceReserveDigits: Boolean,
+        ): CompressionResult {
+            val forceList = forceTokens.filter(String::isNotEmpty)
+            require(forceList.size <= 100) { "Official mode supports up to 100 forced literals." }
+            val placeholders = mutableMapOf<String, String>()
+            for ((index, literal) in forceList.withIndex()) {
+                if (tokenizer.encode(literal, false, false).tokens.size != 1) {
+                    val placeholder = "[NEW$index]"
+                    require(tokenizer.encode(placeholder, false, false).tokens.singleOrNull() == placeholder) {
+                        "Use a model with [NEW0]–[NEW99] placeholders to preserve multi-token literals in official mode."
+                    }
+                    placeholders[literal] = placeholder
+                }
+            }
+            val originals = placeholders.entries.associate { (literal, placeholder) -> placeholder to literal }
+            val substituted =
+                placeholders.entries.fold(text) { current, (literal, placeholder) ->
+                    current.replace(literal, placeholder)
+                }
+            val tokens = tokenizer.encode(substituted, false, false).tokens
+            val chunkEnds = setOf(".", "\n", placeholders["."], placeholders["\n"])
+            val compressed =
+                buildString {
+                    var start = 0
+                    while (start < tokens.size) {
+                        var end = minOf(start + MAX_CONTENT_TOKENS, tokens.lastIndex)
+                        // Upstream treats the boundary as inclusive, before its second tokenization pass.
+                        if (start + MAX_CONTENT_TOKENS < tokens.size) {
+                            end = (end downTo start + 1).firstOrNull { tokens[it] in chunkEnds } ?: end
+                        }
+                        val chunk = decodeWordPieces(tokens.slice(start..end))
+                        val output =
+                            if (reduceRate == 0.0) {
+                                originals.entries.fold(chunk) { current, (placeholder, literal) -> current.replace(placeholder, literal) }
+                            } else {
+                                compressOfficialChunk(chunk, reduceRate, forceTokens, forceReserveDigits, originals)
+                            }
+                        append(output)
+                        start = end + 1
                     }
                 }
-            }.sorted()
-
-        if (expanded.isEmpty()) {
-            return Double.POSITIVE_INFINITY
+            return CompressionResult(
+                compressed,
+                tokenizer.encode(text, false, false).ids.size,
+                tokenizer.encode(compressed, false, false).ids.size,
+            )
         }
 
-        val percentile = ((reduceRate * 100.0) + 1.0).coerceAtMost(100.0) / 100.0
-        val position = percentile * (expanded.lastIndex)
-        val lowerIndex = position.toInt()
-        val upperIndex = max(lowerIndex, kotlin.math.ceil(position).toInt())
-        if (lowerIndex == upperIndex) {
-            return expanded[lowerIndex]
+        private fun compressOfficialChunk(
+            chunk: String,
+            reduceRate: Double,
+            forceTokens: Set<String>,
+            forceReserveDigits: Boolean,
+            originals: Map<String, String>,
+        ): String {
+            val encoding = tokenizer.encode(chunk)
+            val size = minOf(MAX_SEQUENCE_LENGTH, encoding.ids.size)
+            val ids = encoding.ids.copyOf(MAX_SEQUENCE_LENGTH)
+            val mask = LongArray(MAX_SEQUENCE_LENGTH) { if (it < size && ids[it] != 0L) 1L else 0L }
+            val logits = predict(ids, mask)
+            val words = mutableListOf<OfficialWord>()
+            for (index in 0 until size) {
+                val token = encoding.tokens[index]
+                if (token in BERT_SPECIAL_TOKENS) continue
+                val pure = token.trimStart('#')
+                val forced = pure in forceTokens || pure in originals
+                val probability =
+                    if (forced ||
+                        (forceReserveDigits && pure.any(Char::isDigit))
+                    ) {
+                        1.0
+                    } else {
+                        keepProbability(logits, index).toFloat().toDouble()
+                    }
+                if (words.isEmpty() || forced || !token.startsWith("##")) {
+                    words += OfficialWord(originals[token] ?: token, mutableListOf(probability))
+                } else {
+                    words.last().text += pure
+                    words.last().probabilities += probability
+                }
+            }
+            val scores = words.map { it.probabilities.average() }
+            val weightedScores =
+                buildList {
+                    for ((index, word) in words.withIndex()) {
+                        repeat(gptTokenizer.countTokensOrdinary(word.text)) { add(scores[index]) }
+                    }
+                }.sorted()
+            if (weightedScores.isEmpty()) return ""
+
+            val percentile = (100.0 * reduceRate + 1.0).toInt().coerceAtMost(100) / 100.0
+            val position = percentile * weightedScores.lastIndex
+            val lower = position.toInt()
+            val upper = kotlin.math.ceil(position).toInt()
+            val threshold = weightedScores[lower] + (weightedScores[upper] - weightedScores[lower]) * (position - lower)
+            return decodeWordPieces(
+                words.mapIndexedNotNull { index, word ->
+                    val score = scores[index]
+                    word.text.takeIf { score > threshold || (threshold == 1.0 && score == threshold) }
+                },
+            )
         }
 
-        val fraction = position - lowerIndex
-        return expanded[lowerIndex] + (expanded[upperIndex] - expanded[lowerIndex]) * fraction
-    }
-
-    private fun shouldKeep(
-        word: ScoredWord,
-        threshold: Double,
-    ): Boolean {
-        if (threshold == Double.NEGATIVE_INFINITY) {
-            return true
-        }
-        if (threshold == Double.POSITIVE_INFINITY) {
-            return false
-        }
-        return word.keepProbability > threshold
-    }
-
-    private fun chunkText(text: String): List<String> {
-        val encoding = tokenizer.encode(text)
-        val ids = stripBoundarySpecialTokens(encoding.ids)
-        val tokens = stripBoundarySpecialTokens(encoding.tokens.toList())
-        if (ids.isEmpty()) {
-            return emptyList()
-        }
-
-        val chunks = mutableListOf<String>()
-        var start = 0
-        while (start < ids.size) {
-            var endExclusive = minOf(start + MAX_CONTENT_TOKENS, ids.size)
-            if (endExclusive < ids.size) {
-                val preferred = findChunkBoundary(tokens, start, endExclusive)
-                if (preferred > start) {
-                    endExclusive = preferred
+        private fun decodeWordPieces(tokens: List<String>): String =
+            buildString {
+                for ((index, token) in tokens.withIndex()) {
+                    val piece =
+                        when {
+                            index == 0 -> token
+                            token.startsWith("##") -> token.removePrefix("##")
+                            else -> " $token"
+                        }
+                    append(WORDPIECE_CLEANUP.entries.fold(piece) { current, (from, to) -> current.replace(from, to) })
                 }
             }
 
-            val chunkIds = ids.copyOfRange(start, endExclusive)
-            val chunkText = tokenizer.decode(chunkIds).trim()
-            if (chunkText.isNotEmpty()) {
-                chunks += chunkText
+        private fun render(
+            text: String,
+            spans: List<TextSpan>,
+        ): String =
+            buildString {
+                var end = -1
+                for (span in spans.sortedBy { it.start }) {
+                    if (span.end <= end) continue
+                    if (end >= 0 && span.start > end && !last().isWhitespace() && !text[span.start].isWhitespace()) {
+                        append(' ')
+                    }
+                    append(text, maxOf(end, span.start), span.end)
+                    end = span.end
+                }
             }
-            start = endExclusive
-        }
-        return chunks
-    }
 
-    private fun findChunkBoundary(
-        tokens: List<String>,
-        start: Int,
-        endExclusive: Int,
-    ): Int {
-        for (index in endExclusive - 1 downTo start + 1) {
-            if (tokens[index] in CHUNK_END_TOKENS) {
-                return index + 1
-            }
+        /** Releases tokenizer and model resources held by this compressor instance. */
+        override fun close() {
+            tokenizer.use { predictor.close() }
         }
-        return endExclusive
+
+        private fun predict(
+            ids: LongArray,
+            mask: LongArray = LongArray(ids.size) { 1L },
+        ): FloatArray = predictor.predict(ids, mask)
     }
-}
 
 /**
  * Result of a prompt compression operation.
@@ -362,45 +338,44 @@ data class CompressionResult(
     val compressedTokenCount: Int,
 )
 
-private data class ChunkCompressionResult(
-    val text: String,
-    val originalTokenCount: Int,
-    val compressedTokenCount: Int,
-)
-
-private data class ScoredWord(
-    val text: String,
-    val tokenIds: List<Long>,
-    val keepProbability: Double,
-    val tokenCount: Int,
-)
-
-private data class ScoredWordBuilder(
+private data class OfficialWord(
     var text: String,
-    val tokenIds: MutableList<Long>,
-    val keepProbabilities: MutableList<Double>,
+    val probabilities: MutableList<Double>,
 )
 
 private data class CliArgs(
     val modelPath: Path,
+    val engine: InferenceEngine,
     val rate: Double,
     val text: String?,
     val forceTokens: Set<String>,
     val forceReserveDigits: Boolean,
+    val officialBudget: Boolean,
 ) {
     companion object {
         fun parse(args: Array<String>): CliArgs {
-            var modelPath = Paths.get(System.getProperty("user.home"), DEFAULT_MODEL_DIR)
+            var modelPath: Path? = null
+            var engine = InferenceEngine.ONNX
             var rate = 0.5
             var text: String? = null
-            val forceTokens = linkedSetOf("\n", "?", "!", ".", ",")
-            var forceReserveDigits = true
+            val forceTokens = linkedSetOf<String>()
+            var forceReserveDigits = false
+            var officialBudget = false
 
             var index = 0
             while (index < args.size) {
                 when (val arg = args[index]) {
                     "--model-path" -> {
                         modelPath = Paths.get(requireValue(args, ++index, arg))
+                    }
+
+                    "--engine" -> {
+                        engine =
+                            when (requireValue(args, ++index, arg).lowercase()) {
+                                "onnx" -> InferenceEngine.ONNX
+                                "pytorch" -> InferenceEngine.PYTORCH
+                                else -> error("--engine must be onnx or pytorch")
+                            }
                     }
 
                     "--rate" -> {
@@ -415,8 +390,16 @@ private data class CliArgs(
                         forceTokens += requireValue(args, ++index, arg)
                     }
 
+                    "--force-reserve-digits" -> {
+                        forceReserveDigits = true
+                    }
+
                     "--no-force-reserve-digits" -> {
                         forceReserveDigits = false
+                    }
+
+                    "--official-budget" -> {
+                        officialBudget = true
                     }
 
                     "--help", "-h" -> {
@@ -431,11 +414,17 @@ private data class CliArgs(
             }
 
             return CliArgs(
-                modelPath = modelPath,
+                modelPath =
+                    modelPath ?: Paths.get(
+                        System.getProperty("user.home"),
+                        if (engine == InferenceEngine.ONNX) DEFAULT_MODEL_DIR else DEFAULT_PYTORCH_DIR,
+                    ),
+                engine = engine,
                 rate = rate,
                 text = text,
                 forceTokens = forceTokens,
                 forceReserveDigits = forceReserveDigits,
+                officialBudget = officialBudget,
             )
         }
 
@@ -463,26 +452,6 @@ private fun keepProbability(
     return keep / (drop + keep)
 }
 
-private fun isWordStart(token: String): Boolean = !token.startsWith("##")
-
-private fun cleanWordPiece(token: String): String = token.removePrefix("##")
-
-private fun LongArray.to2d(): Array<LongArray> = arrayOf(this)
-
-private fun stripBoundarySpecialTokens(ids: LongArray): LongArray {
-    if (ids.size >= 2 && ids.first() == 101L && ids.last() == 102L) {
-        return ids.copyOfRange(1, ids.size - 1)
-    }
-    return ids
-}
-
-private fun stripBoundarySpecialTokens(tokens: List<String>): List<String> {
-    if (tokens.size >= 2 && tokens.first() == "[CLS]" && tokens.last() == "[SEP]") {
-        return tokens.subList(1, tokens.size - 1)
-    }
-    return tokens
-}
-
 private fun formatRatio(
     kept: Int,
     original: Int,
@@ -499,41 +468,35 @@ private fun printUsageAndExit(): Nothing {
         Usage: ./gradlew run --args="--text 'your prompt here' [--rate 0.5]"
 
         Options:
-          --model-path <path>              Path to the LLMLingua-2 ONNX directory.
-          --rate <0.0-1.0>                 Fraction of tokens to remove. Default: 0.5
+          --model-path <path>              Path to the ONNX export or trained checkpoint directory.
+          --engine <onnx|pytorch>          Inference engine. Default: onnx
+          --rate <0.0-1.0>                 Fraction of words to remove. Default: 0.5
           --text <prompt>                  Prompt to compress. If omitted, stdin is used.
-          --force-token <token>            Token that should always be preserved. Repeatable.
-          --no-force-reserve-digits        Allow numeric tokens to be removed.
+          --force-token <token>            Literal text to preserve. Repeatable.
+          --force-reserve-digits           Always preserve words containing digits.
+          --official-budget                Use the GPT-3.5-weighted per-chunk percentile.
           --help                           Show this message.
         """.trimIndent(),
     )
     kotlin.system.exitProcess(0)
 }
 
-private fun configureTokenizersNativeLibrary() {
-    val platform = Platform.detectPlatform("tokenizers")
-    val libName = System.mapLibraryName("tokenizers")
-    val resourcePath = "native/lib/${platform.classifier}/${platform.flavor}/$libName"
+private val gptTokenizer by lazy { Encodings.newLazyEncodingRegistry().getEncoding(EncodingType.CL100K_BASE) }
 
-    val targetDir = Paths.get("build", "tokenizers-native")
-    val targetLib = targetDir.resolve(libName)
+private val BERT_SPECIAL_TOKENS = setOf("[CLS]", "[SEP]", "[PAD]", "[MASK]", "[UNK]")
 
-    if (!Files.exists(targetLib)) {
-        Files.createDirectories(targetDir)
-        val loader =
-            HuggingFaceTokenizer::class.java.classLoader
-                ?: Thread.currentThread().contextClassLoader
-        val stream =
-            loader.getResourceAsStream(resourcePath)
-                ?: throw IllegalStateException("Native tokenizer library not found: $resourcePath")
-
-        stream.use { input ->
-            Files.copy(input, targetLib, StandardCopyOption.REPLACE_EXISTING)
-        }
-    }
-
-    System.setProperty("RUST_LIBRARY_PATH", targetLib.toAbsolutePath().toString())
-}
-
-private val SPECIAL_TOKENS = setOf("[PAD]", "[UNK]", "[CLS]", "[SEP]", "[MASK]")
-private val CHUNK_END_TOKENS = setOf(".", "!", "?", ";", ":", ",")
+// Matches the Hugging Face WordPiece decoder used by BertTokenizerFast.
+private val WORDPIECE_CLEANUP =
+    mapOf(
+        " ." to ".",
+        " ?" to "?",
+        " !" to "!",
+        " ," to ",",
+        " ' " to "'",
+        " n't" to "n't",
+        " 'm" to "'m",
+        " do not" to " don't",
+        " 's" to "'s",
+        " 've" to "'ve",
+        " 're" to "'re",
+    )
