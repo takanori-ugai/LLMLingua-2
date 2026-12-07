@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import subprocess
 import tempfile
 from pathlib import Path
@@ -13,10 +14,14 @@ from huggingface_hub import hf_hub_download
 from torch.utils.data import DataLoader
 from transformers import (
     AutoModelForTokenClassification,
-    AutoTokenizer,
     DataCollatorForTokenClassification,
     set_seed,
 )
+
+if __package__:
+    from .checkpoint_tokenizer import load_checkpoint_tokenizer
+else:
+    from checkpoint_tokenizer import load_checkpoint_tokenizer
 
 IGNORE_LABEL = -100
 REPOSITORY = Path(__file__).resolve().parents[1]
@@ -41,8 +46,9 @@ def prepare_dataset(args, tokenizer_path, output):
     }
     if args.input_parquet is not None:
         options["input-parquet"] = args.input_parquet.resolve()
+    wrapper = "gradlew.bat" if os.name == "nt" else "gradlew"
     subprocess.run(
-        [str(REPOSITORY / "gradlew"), "prepareKotlin", *(
+        [str(REPOSITORY / wrapper), "prepareKotlin", *(
             f"-Pllmlingua.prepare.{key}={value}" for key, value in options.items()
         )],
         cwd=REPOSITORY,
@@ -57,8 +63,25 @@ def read_prepared_dataset(path, tokenizer_path):
         header = json.loads(source.readline())
         if header["format"] != 1 or header["tokenizer_sha256"] != digest:
             raise ValueError("Dataset format or tokenizer fingerprint does not match")
-        for line in source:
+        for line_number, line in enumerate(source, start=2):
             row = json.loads(line)
+            ids, labels, groups = (row[key] for key in ("input_ids", "labels", "word_groups"))
+            if len(ids) != len(labels) or len(ids) != len(groups) or not labels or (
+                labels[0] != IGNORE_LABEL or labels[-1] != IGNORE_LABEL
+            ):
+                raise ValueError(f"Invalid sequence layout on line {line_number}")
+            targets = {}
+            for label, group in zip(labels, groups):
+                if label == IGNORE_LABEL:
+                    continue
+                if (
+                    type(label) is not int or label not in (0, 1)
+                    or type(group) is not int or not 0 <= group < len(ids)
+                    or targets.setdefault(group, label) != label
+                ):
+                    raise ValueError(f"Invalid binary word label on line {line_number}")
+            if not targets:
+                raise ValueError(f"No labeled words on line {line_number}")
             splits[row["split"]].append({key: row[key] for key in ("input_ids", "labels", "word_groups")})
     if not splits["train"] or not splits["validation"]:
         raise ValueError("Training and validation must both contain labeled sequences")
@@ -145,7 +168,7 @@ def main():
         train, validation = read_prepared_dataset(args.dataset, tokenizer_path)
 
     set_seed(args.seed)
-    tokenizer = AutoTokenizer.from_pretrained(args.base_model)
+    tokenizer = load_checkpoint_tokenizer(args.base_model, tokenizer_path)
     if not tokenizer.is_fast or tokenizer.num_special_tokens_to_add() != 2:
         parser.error("the base model must use a fast BERT tokenizer")
     tokenizer.padding_side = "right"

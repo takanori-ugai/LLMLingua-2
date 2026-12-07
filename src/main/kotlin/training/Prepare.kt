@@ -165,10 +165,14 @@ private fun annotate(
     for (lemma in targetLemmas) {
         val candidates = positions[lemma] ?: continue
         hits++
+        val lowerBound = candidates.binarySearch(previous - radius)
+        val firstCandidate = if (lowerBound >= 0) lowerBound else -lowerBound - 1
         val match =
             candidates
+                .subList(firstCandidate, candidates.size)
                 .asSequence()
-                .filter { labels[it] == 0 && abs(it - previous) <= radius }
+                .takeWhile { it - previous <= radius }
+                .filter { labels[it] == 0 }
                 .minWithOrNull(compareBy<Int> { abs(it - previous) }.thenBy { it < previous })
         if (match != null) {
             labels[match] = 1

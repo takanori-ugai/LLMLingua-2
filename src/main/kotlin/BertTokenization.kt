@@ -36,6 +36,7 @@ internal fun bertWords(
     text: String,
     encoding: Encoding,
     family: TokenizerFamily = TokenizerFamily.BERT,
+    maxContentTokens: Int = MAX_CONTENT_TOKENS,
 ): List<Word> {
     // DJL reports offsets in Unicode code points; String indices use UTF-16.
     val offsets = IntArray(text.codePointCount(0, text.length) + 1)
@@ -80,7 +81,7 @@ internal fun bertWords(
                         (index > 0 && encoding.tokens[index - 1] == "▁")
                 }
             }
-        if (words.isNotEmpty() && continues && words.last().tokenCount < MAX_CONTENT_TOKENS) {
+        if (words.isNotEmpty() && continues && words.last().tokenCount < maxContentTokens) {
             val word = words.last()
             words[words.lastIndex] =
                 Word(word.firstToken, index + 1, TextSpan(minOf(word.source.start, source.start), maxOf(word.source.end, source.end)))
@@ -94,6 +95,7 @@ internal fun bertWords(
 internal fun bertChunkRanges(
     text: String,
     words: List<Word>,
+    maxContentTokens: Int = MAX_CONTENT_TOKENS,
 ): Sequence<IntRange> =
     sequence {
         var start = 0
@@ -101,7 +103,7 @@ internal fun bertChunkRanges(
             val firstToken = words[start].firstToken
             var end = start
             var sentenceEnd = start
-            while (end < words.size && words[end].endToken - firstToken <= MAX_CONTENT_TOKENS) {
+            while (end < words.size && words[end].endToken - firstToken <= maxContentTokens) {
                 val previous = words[end++].source
                 if (end < words.size) {
                     val next = words[end].source

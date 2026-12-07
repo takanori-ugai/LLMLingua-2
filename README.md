@@ -54,7 +54,7 @@ echo "Your long prompt text..." | ./gradlew run --args="--rate 0.5"
 
 ### Run a checkpoint directly with PyTorch
 
-Set `--engine pytorch` to run a trained mBERT or XLM-RoBERTa checkpoint on CPU. Pass the directory created by `trainKotlin` or a local directory containing a published compressor. It must contain Float32 `model.safetensors`, `config.json`, and `tokenizer.json`. Both engines use the same compression options. The direct path loads the checkpoint in the JVM and does not run Python or export ONNX.
+Set `--engine pytorch` to run a trained mBERT or XLM-RoBERTa checkpoint on CPU. Pass the directory created by `trainKotlin` or a local directory containing a published compressor. It must contain Float32 `model.safetensors`, `config.json`, and `tokenizer.json`. Both engines use the same compression options and cap each model input at 512 positions or the checkpoint’s lower sequence limit when available. The direct path loads the checkpoint in the JVM and does not run Python or export ONNX.
 
 ```bash
 ./gradlew run --args="--engine pytorch --model-path build/kotlin-model --text 'Your prompt here' --rate 0.5"
@@ -78,7 +78,7 @@ For ONNX, use `python training/export_onnx.py --model build/llmlingua2-large --o
 | `--rate <0.0-1.0>` | Fraction of words to remove | `0.5` |
 | `--text <prompt>` | Prompt to compress (stdin used if omitted) | - |
 | `--force-token <token>` | Literal text to preserve (repeatable) | None |
-| `--force-reserve-digits` | Always retain words containing digits | Off |
+| `--force-reserve-digits` | Protect words containing digits in word mode. Boost digit subwords in official mode | Off |
 | `--official-budget` | Use the GPT-3.5-weighted percentile within each chunk | Off |
 | `--help` | Show help message | - |
 
@@ -115,7 +115,9 @@ A removal rate of `0` returns the input verbatim. Explicit preservation options 
 
 `--official-budget` uses the Microsoft Python compressor's selection strategy for a single prompt. It splits the subword tokens at the last period within the chunk window when possible, decodes and retokenizes each chunk for scoring, and applies the per-chunk percentile weighted by GPT-3.5 token count. It uses WordPiece cleanup for mBERT and SentencePiece spacing for XLM-RoBERTa, then concatenates the chunks directly. This also normalizes the input at removal rate `0`. The CLI reports GPT-3.5 token retention in this mode. `--rate` still specifies the fraction to remove, so Python `rate=0.8` corresponds to `--rate 0.2 --official-budget`.
 
-To preserve a newline or another literal that does not tokenize to exactly one WordPiece in official mode, the tokenizer and model must include the official `[NEW0]`–`[NEW99]` placeholders. For ONNX, add `--official-force-tokens` when exporting. For direct inference, use a checkpoint that already includes the placeholders and their embeddings. Use the same order of `--force-token` options as the Python `force_tokens` list.
+To preserve a newline or another literal that does not tokenize to exactly one WordPiece in official mode, the tokenizer and model must include the official `[NEW0]`–`[NEW99]` placeholders. For ONNX, add `--official-force-tokens` when exporting. For direct inference, use a checkpoint that already includes the placeholders and their embeddings. Use the same order of `--force-token` options as the Python `force_tokens` list. If a placeholder collides with the input, the CLI selects another available placeholder.
+
+Official mode follows Python's subword-level digit weighting. Other pieces can lower a word's average score below the selection threshold. In mBERT official mode at positive removal rates, WordPiece cleanup also applies to restored forced literals, so a literal such as `Paris .` may appear as `Paris.`. At a full window, the CLI can omit the final separator as Python does. If retokenizing would also truncate content, the CLI moves that content to the next chunk.
 
 ## Training LLMLingua-2-small with Kotlin
 
@@ -149,7 +151,7 @@ python training/train.py --base-model build/mbert-base --dataset build/meetingba
 
 The Python trainer can use the same prepared JSONL as the Kotlin trainer. If `--dataset` is omitted, it invokes Kotlin preparation using the public data or the local `--input-parquet` file. Microsoft's [experiments](https://github.com/microsoft/LLMLingua/tree/main/experiments/llmlingua2) document GPT-4 data collection and benchmark evaluation.
 
-Export the trained checkpoint for the Kotlin CLI using the same script. The output directory must be empty or absent.
+Export the trained checkpoint for the Kotlin CLI using the same script. The ONNX export destination must not already exist.
 
 ```bash
 python training/export_onnx.py --model build/llmlingua2-small --output-dir build/llmlingua2-small-onnx

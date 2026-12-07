@@ -1,6 +1,7 @@
 package org.example
 
 import ai.djl.ModelException
+import ai.djl.huggingface.tokenizers.Encoding
 import ai.djl.huggingface.tokenizers.HuggingFaceTokenizer
 import com.knuddels.jtokkit.Encodings
 import com.knuddels.jtokkit.api.EncodingType
@@ -82,11 +83,13 @@ class Llmlingua2Compressor
             try {
                 when (engine) {
                     InferenceEngine.ONNX -> OnnxLogitModel(modelPath, family)
-                    InferenceEngine.PYTORCH -> PyTorchLogitModel(modelPath)
+                    InferenceEngine.PYTORCH -> PyTorchLogitModel(modelPath, family)
                 }
             } catch (error: Throwable) {
                 tokenizer.use { throw error }
             }
+
+        private val maxContentTokens = predictor.sequenceLimit - 2
 
         /**
          * Keeps the highest-scoring words across the entire prompt, in input order.
@@ -108,28 +111,34 @@ class Llmlingua2Compressor
 
             val encoding = tokenizer.encode(text)
             val ids = encoding.ids
-            val words = bertWords(text, encoding, family)
+            val words = bertWords(text, encoding, family, maxContentTokens)
             val originalTokenCount = words.sumOf { it.tokenCount }
             if (reduceRate == 0.0) {
                 return CompressionResult(text, originalTokenCount, originalTokenCount)
             }
 
             val protectedSpans =
-                forceTokens.filter { it.isNotEmpty() }.flatMap { literal ->
-                    sequence {
-                        var start = text.indexOf(literal)
-                        while (start >= 0) {
-                            yield(TextSpan(start, start + literal.length))
-                            start = text.indexOf(literal, start + literal.length)
-                        }
-                    }.toList()
-                }
+                forceTokens
+                    .filter { it.isNotEmpty() }
+                    .flatMap { literal ->
+                        sequence {
+                            var start = text.indexOf(literal)
+                            while (start >= 0) {
+                                yield(TextSpan(start, start + literal.length))
+                                start = text.indexOf(literal, start + literal.length)
+                            }
+                        }.toList()
+                    }.sortedBy(TextSpan::start)
+            var spanIndex = 0
             val protectedWords =
                 words.indices
                     .filter { index ->
                         val source = words[index].source
+                        while (spanIndex < protectedSpans.size && protectedSpans[spanIndex].end <= source.start) {
+                            spanIndex++
+                        }
                         (forceReserveDigits && text.substring(source.start, source.end).any(Char::isDigit)) ||
-                            protectedSpans.any { it.start < source.end && source.start < it.end }
+                            (spanIndex < protectedSpans.size && protectedSpans[spanIndex].start < source.end)
                     }.toSet()
             val removedWordCount =
                 BigDecimal
@@ -166,7 +175,7 @@ class Llmlingua2Compressor
             // Read the model's boundary token IDs from its tokenizer template.
             val cls = ids.first()
             val sep = ids.last()
-            for (range in bertChunkRanges(text, words)) {
+            for (range in bertChunkRanges(text, words, maxContentTokens)) {
                 val firstToken = words[range.first].firstToken
                 val content = ids.copyOfRange(firstToken, words[range.last].endToken)
                 val logits = predict(longArrayOf(cls) + content + longArrayOf(sep))
@@ -189,15 +198,22 @@ class Llmlingua2Compressor
         ): CompressionResult {
             val forceList = forceTokens.filter(String::isNotEmpty)
             require(forceList.size <= 100) { "Official mode supports up to 100 forced literals." }
+            val replacements = forceList.withIndex().filter { tokenizer.encode(it.value, false, false).tokens.size != 1 }
             val placeholders = mutableMapOf<String, String>()
-            for ((index, literal) in forceList.withIndex()) {
-                if (tokenizer.encode(literal, false, false).tokens.size != 1) {
-                    val placeholder = "[NEW$index]"
-                    require(tokenizer.encode(placeholder, false, false).tokens.singleOrNull() == placeholder) {
-                        "Use a model with [NEW0]–[NEW99] placeholders to preserve multi-token literals in official mode."
-                    }
-                    placeholders[literal] = placeholder
+            for ((index, literal) in replacements) {
+                val placeholder =
+                    (sequenceOf(index) + (0 until 100).asSequence().filter { it != index })
+                        .map { "[NEW$it]" }
+                        .firstOrNull { candidate ->
+                            candidate !in text && candidate !in placeholders.values &&
+                                forceList.none { candidate in it } &&
+                                replacements.none { it.value in candidate } &&
+                                tokenizer.encode(candidate, false, false).tokens.singleOrNull() == candidate
+                        }
+                requireNotNull(placeholder) {
+                    "Official mode needs an available [NEW0]–[NEW99] placeholder that does not collide with the prompt or forced literals."
                 }
+                placeholders[literal] = placeholder
             }
             val originals = placeholders.entries.associate { (literal, placeholder) -> placeholder to literal }
             val substituted =
@@ -210,9 +226,9 @@ class Llmlingua2Compressor
                 buildString {
                     var start = 0
                     while (start < tokens.size) {
-                        var end = minOf(start + MAX_CONTENT_TOKENS, tokens.lastIndex)
+                        var end = minOf(start + maxContentTokens, tokens.lastIndex)
                         // Upstream treats the boundary as inclusive, before its second tokenization pass.
-                        if (start + MAX_CONTENT_TOKENS < tokens.size) {
+                        if (start + maxContentTokens < tokens.size) {
                             end = (end downTo start + 1).firstOrNull { tokens[it] in chunkEnds } ?: end
                         }
                         val chunk = decodeModelTokens(tokens.slice(start..end))
@@ -220,7 +236,16 @@ class Llmlingua2Compressor
                             if (reduceRate == 0.0) {
                                 originals.entries.fold(chunk) { current, (placeholder, literal) -> current.replace(placeholder, literal) }
                             } else {
-                                compressOfficialChunk(chunk, reduceRate, forceTokens, forceReserveDigits, originals)
+                                var encoding = tokenizer.encode(chunk)
+                                // Upstream may omit the final separator at a full window. Keep all content pieces.
+                                while (encoding.ids.size > predictor.sequenceLimit + 1 && end > start) {
+                                    end--
+                                    encoding = tokenizer.encode(decodeModelTokens(tokens.slice(start..end)))
+                                }
+                                require(encoding.ids.size <= predictor.sequenceLimit + 1) {
+                                    "A retokenized subword exceeds the checkpoint's input window"
+                                }
+                                compressOfficialChunk(encoding, reduceRate, forceTokens, forceReserveDigits, originals)
                             }
                         append(output)
                         start = end + 1
@@ -234,16 +259,15 @@ class Llmlingua2Compressor
         }
 
         private fun compressOfficialChunk(
-            chunk: String,
+            encoding: Encoding,
             reduceRate: Double,
             forceTokens: Set<String>,
             forceReserveDigits: Boolean,
             originals: Map<String, String>,
         ): String {
-            val encoding = tokenizer.encode(chunk)
-            val size = minOf(MAX_SEQUENCE_LENGTH, encoding.ids.size)
-            val ids = LongArray(MAX_SEQUENCE_LENGTH) { if (it < size) encoding.ids[it] else family.padId }
-            val mask = LongArray(MAX_SEQUENCE_LENGTH) { if (ids[it] != family.padId) 1L else 0L }
+            val size = minOf(encoding.ids.size, predictor.sequenceLimit)
+            val ids = LongArray(predictor.sequenceLimit) { if (it < size) encoding.ids[it] else family.padId }
+            val mask = LongArray(ids.size) { if (ids[it] != family.padId) 1L else 0L }
             val logits = predict(ids, mask)
             val words = mutableListOf<OfficialWord>()
             for (index in 0 until size) {
@@ -482,7 +506,7 @@ private fun printUsageAndExit(): Nothing {
           --rate <0.0-1.0>                 Fraction of words to remove. Default: 0.5
           --text <prompt>                  Prompt to compress. If omitted, stdin is used.
           --force-token <token>            Literal text to preserve. Repeatable.
-          --force-reserve-digits           Always preserve words containing digits.
+          --force-reserve-digits           Protect digit words in word mode. In official mode, boost digit subwords.
           --official-budget                Use the GPT-3.5-weighted per-chunk percentile.
           --help                           Show this message.
         """.trimIndent(),

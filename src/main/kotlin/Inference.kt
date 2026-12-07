@@ -10,6 +10,7 @@ import com.google.gson.JsonParser
 import org.example.training.Bert
 import org.example.training.SafeTensorReader
 import java.nio.file.Path
+import kotlin.io.path.exists
 import kotlin.io.path.readText
 
 enum class InferenceEngine {
@@ -18,6 +19,8 @@ enum class InferenceEngine {
 }
 
 internal interface LogitModel : AutoCloseable {
+    val sequenceLimit: Int
+
     fun predict(
         ids: LongArray,
         mask: LongArray,
@@ -30,6 +33,21 @@ internal class OnnxLogitModel
         path: Path,
         private val family: TokenizerFamily = TokenizerFamily.BERT,
     ) : LogitModel {
+        override val sequenceLimit =
+            path.resolve("config.json").let { config ->
+                if (config.exists()) {
+                    val positions = JsonParser.parseString(config.readText()).asJsonObject["max_position_embeddings"]?.asInt
+                    sequenceLimit(positions, family)
+                } else {
+                    MAX_SEQUENCE_LENGTH
+                }
+            }
+
+        init {
+            // ONNX tensors used here do not need DJL's PyTorch fallback.
+            System.setProperty("ai.djl.onnx.disable_alternative", "true")
+        }
+
         private val model =
             Criteria
                 .builder()
@@ -70,18 +88,30 @@ internal class OnnxLogitModel
 
 internal class PyTorchLogitModel(
     path: Path,
+    family: TokenizerFamily,
 ) : LogitModel {
+    override val sequenceLimit: Int
     private val manager = NDManager.newBaseManager(Device.cpu(), "PyTorch")
     private val model =
         try {
             val config = JsonParser.parseString(path.resolve("config.json").readText()).asJsonObject
+            val labels = config["id2label"]?.asJsonObject
+            val classZero =
+                labels
+                    ?.get("0")
+                    ?.asString
+                    ?.trim()
+                    ?.lowercase()
             val classOne =
-                config["id2label"]
-                    ?.asJsonObject
+                labels
                     ?.get("1")
                     ?.asString
+                    ?.trim()
                     ?.lowercase()
-            require(classOne !in setOf("discard", "drop", "remove")) { "Class 1 must represent preservation" }
+            require(classZero !in setOf("keep", "preserve", "retain") && classOne !in setOf("delete", "discard", "drop", "remove")) {
+                "Class 1 must represent preservation"
+            }
+            sequenceLimit = sequenceLimit(config["max_position_embeddings"].asInt, family)
             SafeTensorReader(path.resolve("model.safetensors")).use { checkpoint ->
                 Bert(config, manager, checkpoint, trainable = false)
             }
@@ -93,7 +123,7 @@ internal class PyTorchLogitModel(
         ids: LongArray,
         mask: LongArray,
     ): FloatArray {
-        require(ids.size <= model.maxPositions && ids.all { it in 0 until model.vocabularySize.toLong() }) {
+        require(ids.size <= sequenceLimit && ids.all { it in 0 until model.vocabularySize.toLong() }) {
             "Input exceeds the BERT checkpoint's vocabulary or position limit"
         }
         return manager.newSubManager().use { scope ->
@@ -105,4 +135,14 @@ internal class PyTorchLogitModel(
     override fun close() {
         manager.close()
     }
+}
+
+private fun sequenceLimit(
+    positions: Int?,
+    family: TokenizerFamily,
+): Int {
+    val reservedPositions = if (family == TokenizerFamily.XLM_ROBERTA) family.padId.toInt() + 1 else 0
+    val limit = positions?.minus(reservedPositions)?.coerceAtMost(MAX_SEQUENCE_LENGTH) ?: MAX_SEQUENCE_LENGTH
+    require(limit > 2) { "The checkpoint must support at least one content token and two boundary tokens" }
+    return limit
 }

@@ -12,7 +12,6 @@ import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import java.nio.file.Files
 import java.nio.file.Path
-import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.util.HexFormat
 import kotlin.io.path.exists
@@ -39,7 +38,11 @@ fun main(args: Array<String>) {
         "Output directory must be empty or absent"
     }
     val config = JsonParser.parseString(base.resolve("config.json").readText()).asJsonObject
-    val data = readDataset(options.dataset, base.resolve("tokenizer.json"))
+    val tokenizerFiles =
+        listOf("tokenizer.json", "tokenizer_config.json", "special_tokens_map.json", "vocab.txt")
+            .filter { it == "tokenizer.json" || base.resolve(it).exists() }
+            .associateWith { Files.readAllBytes(base.resolve(it)) }
+    val data = readDataset(options.dataset, tokenizerFingerprint(tokenizerFiles.getValue("tokenizer.json")))
     val engine = Engine.getEngine("PyTorch")
     engine.setRandomSeed(options.seed)
     val random = Random(options.seed)
@@ -67,7 +70,7 @@ fun main(args: Array<String>) {
             val validationLoss = runEpoch(model, data.validation, options.batchSize, manager, engine)
             println("Epoch $epoch/${options.epochs}: train loss=$trainLoss, validation loss=$validationLoss")
             if (validationLoss < best) {
-                saveCheckpoint(options.output, base, config, model, epoch, trainLoss, validationLoss)
+                saveCheckpoint(options.output, tokenizerFiles, config, model, epoch, trainLoss, validationLoss)
                 best = validationLoss
             }
         }
@@ -132,13 +135,12 @@ private data class TrainingData(
 
 private fun readDataset(
     dataset: Path,
-    tokenizer: Path,
+    tokenizerDigest: String,
 ): TrainingData =
     Files.newBufferedReader(dataset).use { reader ->
         val header = JsonParser.parseString(requireNotNull(reader.readLine()) { "Empty dataset" }).asJsonObject
         require(header["format"].asInt == 1) { "Unsupported dataset format" }
-        val digest = tokenizerFingerprint(tokenizer)
-        require(digest == header["tokenizer_sha256"].asString) { "Dataset was encoded with a different tokenizer" }
+        require(tokenizerDigest == header["tokenizer_sha256"].asString) { "Dataset was encoded with a different tokenizer" }
         val training = mutableListOf<Example>()
         val validation = mutableListOf<Example>()
         reader.lineSequence().forEachIndexed { line, raw ->
@@ -244,7 +246,7 @@ private fun batchLoss(
 
 private fun saveCheckpoint(
     output: Path,
-    base: Path,
+    tokenizerFiles: Map<String, ByteArray>,
     config: JsonObject,
     model: Bert,
     epoch: Int,
@@ -252,9 +254,8 @@ private fun saveCheckpoint(
     validation: Double,
 ) {
     Files.createDirectories(output)
-    for (name in listOf("tokenizer.json", "tokenizer_config.json", "special_tokens_map.json", "vocab.txt")) {
-        val source = base.resolve(name)
-        if (source.exists()) Files.copy(source, output.resolve(name), StandardCopyOption.REPLACE_EXISTING)
+    for ((name, contents) in tokenizerFiles) {
+        Files.write(output.resolve(name), contents)
     }
     val savedConfig = config.deepCopy()
     savedConfig.add("architectures", JsonArray().apply { add("BertForTokenClassification") })
@@ -284,5 +285,7 @@ private fun saveCheckpoint(
     output.resolve("training_metrics.json").writeText(metrics.toString() + "\n")
 }
 
-internal fun tokenizerFingerprint(path: Path): String =
-    HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(path)))
+internal fun tokenizerFingerprint(path: Path): String = tokenizerFingerprint(Files.readAllBytes(path))
+
+private fun tokenizerFingerprint(contents: ByteArray): String =
+    HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(contents))
