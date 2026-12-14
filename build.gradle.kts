@@ -15,7 +15,7 @@ repositories {
 
 dependencies {
     implementation("ai.djl:api:0.41.0")
-    implementation("ai.djl.onnxruntime:onnxruntime-engine:0.40.0")
+    implementation("ai.djl.onnxruntime:onnxruntime-engine:0.41.0")
     implementation("ai.djl.huggingface:tokenizers:0.40.0")
     testImplementation(kotlin("test"))
 }
