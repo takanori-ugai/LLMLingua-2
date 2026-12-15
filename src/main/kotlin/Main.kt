@@ -196,21 +196,29 @@ class Llmlingua2Compressor
                 (forceList.filter { it in matchedLiterals } + matchedLiterals)
                     .distinct()
                     .filter { tokenizer.encode(it, false, false).tokens.size != 1 }
-            val placeholders = mutableMapOf<String, String>()
-            for (literal in replacements) {
-                val index = forceList.indexOf(literal)
-                val placeholder =
-                    (sequenceOf(index).filter { it >= 0 } + (0 until 100).asSequence().filter { it != index })
+            val availablePlaceholders =
+                if (replacements.isEmpty()) {
+                    mutableSetOf()
+                } else {
+                    (0 until 100)
                         .map { "[NEW$it]" }
-                        .firstOrNull { candidate ->
-                            candidate !in text && candidate !in placeholders.values &&
-                                tokenizer.encode(candidate, false, false).tokens.singleOrNull() == candidate
-                        }
-                requireNotNull(placeholder) {
-                    "Official mode needs an available [NEW0]–[NEW99] placeholder that does not collide with the prompt."
+                        .filter { candidate ->
+                            candidate !in text && tokenizer.encode(candidate, false, false).tokens.singleOrNull() == candidate
+                        }.toMutableSet()
                 }
-                placeholders[literal] = placeholder
+            require(replacements.size <= availablePlaceholders.size) {
+                "Official mode needs ${replacements.size} distinct forced replacements, but only " +
+                    "${availablePlaceholders.size} [NEW0]–[NEW99] placeholders are available in this model and prompt."
             }
+            val placeholders =
+                replacements.associateWith { literal ->
+                    val preferred = "[NEW${forceList.indexOf(literal)}]"
+                    if (availablePlaceholders.remove(preferred)) {
+                        preferred
+                    } else {
+                        availablePlaceholders.first().also { availablePlaceholders.remove(it) }
+                    }
+                }
             val originals = placeholders.entries.associate { (literal, placeholder) -> placeholder to literal }
             val substituted =
                 buildString {

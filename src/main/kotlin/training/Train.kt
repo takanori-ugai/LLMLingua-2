@@ -35,7 +35,16 @@ fun main(args: Array<String>) {
     }
     val options = TrainOptions.parse(args)
     val base = options.base
-    require(!options.output.exists() || (Files.isDirectory(options.output) && Files.list(options.output).use { !it.findAny().isPresent })) {
+    val output =
+        if (options.output.exists() || Files.isSymbolicLink(options.output)) {
+            options.output.toRealPath()
+        } else {
+            options.output.toAbsolutePath()
+        }
+    require(!Path.of("").toRealPath().startsWith(output)) {
+        "Output directory must not be the current working directory or one of its ancestors"
+    }
+    require(!output.exists() || (Files.isDirectory(output) && Files.list(output).use { !it.findAny().isPresent })) {
         "Output directory must be empty or absent"
     }
     val config = JsonParser.parseString(base.resolve("config.json").readText()).asJsonObject
@@ -71,7 +80,7 @@ fun main(args: Array<String>) {
             val validationLoss = runEpoch(model, data.validation, options.batchSize, manager, engine)
             println("Epoch $epoch/${options.epochs}: train loss=$trainLoss, validation loss=$validationLoss")
             if (validationLoss < best) {
-                saveCheckpoint(options.output, tokenizerFiles, config, model, epoch, trainLoss, validationLoss)
+                saveCheckpoint(output, tokenizerFiles, config, model, epoch, trainLoss, validationLoss)
                 best = validationLoss
             }
         }
@@ -254,23 +263,22 @@ private fun saveCheckpoint(
     train: Double,
     validation: Double,
 ) {
-    val destination = output.toAbsolutePath()
-    Files.createDirectories(destination.parent)
-    val workspace = Files.createTempDirectory(destination.parent, ".checkpoint-")
+    Files.createDirectories(output.parent)
+    val workspace = Files.createTempDirectory(output.parent, ".checkpoint-")
     val candidate = workspace.resolve("candidate")
     val previous = workspace.resolve("previous")
     try {
         Files.createDirectory(candidate)
         writeCheckpoint(candidate, tokenizerFiles, config, model, epoch, train, validation)
-        if (Files.exists(destination)) {
-            Files.move(destination, previous, ATOMIC_MOVE)
+        if (Files.exists(output)) {
+            Files.move(output, previous, ATOMIC_MOVE)
         }
         try {
-            Files.move(candidate, destination, ATOMIC_MOVE)
+            Files.move(candidate, output, ATOMIC_MOVE)
         } catch (error: Exception) {
             if (Files.exists(previous)) {
                 try {
-                    Files.move(previous, destination, ATOMIC_MOVE)
+                    Files.move(previous, output, ATOMIC_MOVE)
                 } catch (rollback: Exception) {
                     error.addSuppressed(rollback)
                     throw IllegalStateException("Previous checkpoint is available at $previous", error)

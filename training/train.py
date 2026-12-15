@@ -183,8 +183,13 @@ def main():
         or args.learning_rate <= 0
     ):
         parser.error("epochs, batch size, window radius, and learning rate must be positive")
-    if args.output_dir is not None and args.output_dir.exists() and any(args.output_dir.iterdir()):
-        parser.error("output directory must be empty")
+    if args.output_dir is not None:
+        output_dir = args.output_dir.resolve()
+        cwd = Path.cwd().resolve()
+        if output_dir == cwd or output_dir in cwd.parents:
+            parser.error("output directory must not be the current working directory or one of its ancestors")
+        if output_dir.exists() and (not output_dir.is_dir() or any(output_dir.iterdir())):
+            parser.error("output directory must be empty or absent")
     if args.prepare_kotlin is not None and (args.prepare_kotlin.exists() or args.dataset is not None):
         parser.error("--prepare-kotlin requires an output path that does not already exist and a raw Parquet dataset")
     tokenizer_path = tokenizer_file(args.base_model)
@@ -232,7 +237,7 @@ def main():
         print(f"Epoch {epoch}/{args.epochs}: train loss={train_loss:.6f}, validation loss={val_loss:.6f}", flush=True)
         if val_loss < best_loss:
             save_checkpoint(
-                args.output_dir, model, tokenizer, tokenizer_bytes,
+                output_dir, model, tokenizer, tokenizer_bytes,
                 {"epoch": epoch, "train_loss": train_loss, "validation_loss": val_loss},
             )
             best_loss = val_loss
