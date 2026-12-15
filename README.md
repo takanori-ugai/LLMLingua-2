@@ -20,7 +20,7 @@ Export the published LLMLingua-2 checkpoint to ONNX and save the tokenizer files
 Install PyTorch, Transformers, and ONNX in the same Python environment, then run:
 
 ```bash
-pip install 'numpy<2' 'transformers==4.37.2' 'huggingface-hub<1' 'onnx==1.17.0'
+pip install 'numpy<2' 'transformers==4.37.2' 'huggingface-hub>=0.34,<1' 'onnx==1.17.0'
 python training/export_onnx.py \
   --model microsoft/llmlingua-2-bert-base-multilingual-cased-meetingbank \
   --output-dir ~/llmlingua2_onnx
@@ -77,7 +77,7 @@ For ONNX, use `python training/export_onnx.py --model build/llmlingua2-large --o
 | `--model-path <path>` | ONNX export or trained mBERT checkpoint directory | `~/llmlingua2_onnx` or `~/llmlingua2_pytorch` |
 | `--rate <0.0-1.0>` | Fraction of words to remove | `0.5` |
 | `--text <prompt>` | Prompt to compress (stdin used if omitted) | - |
-| `--force-token <token>` | Literal text to preserve (repeatable) | None |
+| `--force-token <token>` | Literal text to preserve (repeatable). Official mode skips model special tokens. | None |
 | `--force-reserve-digits` | Protect words containing digits in word mode. Boost digit subwords in official mode | Off |
 | `--official-budget` | Use the GPT-3.5-weighted percentile within each chunk | Off |
 | `--help` | Show help message | - |
@@ -115,7 +115,7 @@ A removal rate of `0` returns the input verbatim. Explicit preservation options 
 
 `--official-budget` uses the Microsoft Python compressor's selection strategy for a single prompt. It splits the subword tokens at the last period within the chunk window when possible, decodes and retokenizes each chunk for scoring, and applies the per-chunk percentile weighted by GPT-3.5 token count. It uses WordPiece cleanup for mBERT and SentencePiece spacing for XLM-RoBERTa, then concatenates the chunks directly. This also normalizes the input at removal rate `0`. The CLI reports GPT-3.5 token retention in this mode. `--rate` still specifies the fraction to remove, so Python `rate=0.8` corresponds to `--rate 0.2 --official-budget`.
 
-To preserve a newline or another literal that does not tokenize to exactly one WordPiece in official mode, the tokenizer and model must include the official `[NEW0]`–`[NEW99]` placeholders. For ONNX, add `--official-force-tokens` when exporting. For direct inference, use a checkpoint that already includes the placeholders and their embeddings. Use the same order of `--force-token` options as the Python `force_tokens` list. If a placeholder collides with the input, the CLI selects another available placeholder.
+To preserve a newline or another literal that does not tokenize to exactly one WordPiece in official mode, the tokenizer and model must include the official `[NEW0]`–`[NEW99]` placeholders. For ONNX, add `--official-force-tokens` when exporting. For direct inference, use a checkpoint that already includes the placeholders and their embeddings. Use the same order of `--force-token` options as the Python `force_tokens` list. If a placeholder collides with the input, the CLI selects another available placeholder. Overlapping forced matches share a single placeholder when the combined literal spans multiple tokens.
 
 Official mode follows Python's subword-level digit weighting. Other pieces can lower a word's average score below the selection threshold. In mBERT official mode at positive removal rates, WordPiece cleanup also applies to restored forced literals, so a literal such as `Paris .` may appear as `Paris.`. At a full window, the CLI can omit the final separator as Python does. If retokenizing would also truncate content, the CLI moves that content to the next chunk.
 
@@ -145,7 +145,7 @@ Training matches each mBERT word to the annotation with the largest character ov
 Install PyTorch for your CPU or CUDA environment, then install the remaining dependencies in the same Python environment.
 
 ```bash
-pip install 'numpy<2' 'transformers==4.37.2' 'huggingface-hub<1'
+pip install 'numpy<2' 'transformers==4.37.2' 'huggingface-hub>=0.34,<1'
 python training/train.py --base-model build/mbert-base --dataset build/meetingbank.jsonl --output-dir build/llmlingua2-small
 ```
 

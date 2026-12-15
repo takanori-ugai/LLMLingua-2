@@ -37,6 +37,9 @@ fun main(args: Array<String>) {
         "--rate must be between 0.0 and 1.0."
     }
 
+    if (cli.engine == InferenceEngine.ONNX) {
+        System.getProperties().putIfAbsent("ai.djl.onnx.disable_alternative", "true")
+    }
     Llmlingua2Compressor(cli.modelPath, cli.engine).use { compressor ->
         val result =
             compressor.compress(
@@ -117,18 +120,7 @@ class Llmlingua2Compressor
                 return CompressionResult(text, originalTokenCount, originalTokenCount)
             }
 
-            val protectedSpans =
-                forceTokens
-                    .filter { it.isNotEmpty() }
-                    .flatMap { literal ->
-                        sequence {
-                            var start = text.indexOf(literal)
-                            while (start >= 0) {
-                                yield(TextSpan(start, start + literal.length))
-                                start = text.indexOf(literal, start + literal.length)
-                            }
-                        }.toList()
-                    }.sortedBy(TextSpan::start)
+            val protectedSpans = forcedSpans(text, forceTokens)
             var spanIndex = 0
             val protectedWords =
                 words.indices
@@ -137,7 +129,7 @@ class Llmlingua2Compressor
                         while (spanIndex < protectedSpans.size && protectedSpans[spanIndex].end <= source.start) {
                             spanIndex++
                         }
-                        (forceReserveDigits && text.substring(source.start, source.end).any(Char::isDigit)) ||
+                        (forceReserveDigits && text.substring(source.start, source.end).codePoints().anyMatch(Character::isDigit)) ||
                             (spanIndex < protectedSpans.size && protectedSpans[spanIndex].start < source.end)
                     }.toSet()
             val removedWordCount =
@@ -198,30 +190,42 @@ class Llmlingua2Compressor
         ): CompressionResult {
             val forceList = forceTokens.filter(String::isNotEmpty)
             require(forceList.size <= 100) { "Official mode supports up to 100 forced literals." }
-            val replacements = forceList.withIndex().filter { tokenizer.encode(it.value, false, false).tokens.size != 1 }
+            val spans = forcedSpans(text, forceList)
+            val matchedLiterals = spans.map { text.substring(it.start, it.end) }.toSet()
+            val replacements =
+                (forceList.filter { it in matchedLiterals } + matchedLiterals)
+                    .distinct()
+                    .filter { tokenizer.encode(it, false, false).tokens.size != 1 }
             val placeholders = mutableMapOf<String, String>()
-            for ((index, literal) in replacements) {
+            for (literal in replacements) {
+                val index = forceList.indexOf(literal)
                 val placeholder =
-                    (sequenceOf(index) + (0 until 100).asSequence().filter { it != index })
+                    (sequenceOf(index).filter { it >= 0 } + (0 until 100).asSequence().filter { it != index })
                         .map { "[NEW$it]" }
                         .firstOrNull { candidate ->
                             candidate !in text && candidate !in placeholders.values &&
-                                forceList.none { candidate in it } &&
-                                replacements.none { it.value in candidate } &&
                                 tokenizer.encode(candidate, false, false).tokens.singleOrNull() == candidate
                         }
                 requireNotNull(placeholder) {
-                    "Official mode needs an available [NEW0]–[NEW99] placeholder that does not collide with the prompt or forced literals."
+                    "Official mode needs an available [NEW0]–[NEW99] placeholder that does not collide with the prompt."
                 }
                 placeholders[literal] = placeholder
             }
             val originals = placeholders.entries.associate { (literal, placeholder) -> placeholder to literal }
             val substituted =
-                placeholders.entries.fold(text) { current, (literal, placeholder) ->
-                    current.replace(literal, placeholder)
+                buildString {
+                    var start = 0
+                    for (span in spans) {
+                        val literal = text.substring(span.start, span.end)
+                        append(text, start, span.start)
+                        append(placeholders[literal] ?: literal)
+                        start = span.end
+                    }
+                    append(text, start, text.length)
                 }
             val tokens = tokenizer.encode(substituted, false, false).tokens
             val chunkEnds = setOf(".", "\n", placeholders["."], placeholders["\n"])
+            val forcedWords = forceTokens + matchedLiterals
             val compressed =
                 buildString {
                     var start = 0
@@ -245,7 +249,7 @@ class Llmlingua2Compressor
                                 require(encoding.ids.size <= predictor.sequenceLimit + 1) {
                                     "A retokenized subword exceeds the checkpoint's input window"
                                 }
-                                compressOfficialChunk(encoding, reduceRate, forceTokens, forceReserveDigits, originals)
+                                compressOfficialChunk(encoding, reduceRate, forcedWords, forceReserveDigits, originals)
                             }
                         append(output)
                         start = end + 1
@@ -327,6 +331,34 @@ class Llmlingua2Compressor
                             else -> " $token"
                         }
                     append(WORDPIECE_CLEANUP.entries.fold(piece) { current, (from, to) -> current.replace(from, to) })
+                }
+            }
+        }
+
+        private fun forcedSpans(
+            text: String,
+            literals: Iterable<String>,
+        ): List<TextSpan> {
+            val matches =
+                literals
+                    .filter(String::isNotEmpty)
+                    .flatMap { literal ->
+                        sequence {
+                            var start = text.indexOf(literal)
+                            while (start >= 0) {
+                                yield(TextSpan(start, start + literal.length))
+                                start = text.indexOf(literal, start + 1)
+                            }
+                        }.toList()
+                    }.sortedBy(TextSpan::start)
+            return buildList {
+                for (match in matches) {
+                    val previous = lastOrNull()
+                    if (previous != null && match.start < previous.end) {
+                        this[lastIndex] = TextSpan(previous.start, maxOf(previous.end, match.end))
+                    } else {
+                        add(match)
+                    }
                 }
             }
         }
@@ -505,7 +537,7 @@ private fun printUsageAndExit(): Nothing {
           --engine <onnx|pytorch>          Inference engine. Default: onnx
           --rate <0.0-1.0>                 Fraction of words to remove. Default: 0.5
           --text <prompt>                  Prompt to compress. If omitted, stdin is used.
-          --force-token <token>            Literal text to preserve. Repeatable.
+          --force-token <token>            Literal text to preserve. Repeatable. Official mode skips model special tokens.
           --force-reserve-digits           Protect digit words in word mode. In official mode, boost digit subwords.
           --official-budget                Use the GPT-3.5-weighted per-chunk percentile.
           --help                           Show this message.

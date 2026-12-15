@@ -12,6 +12,7 @@ import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.security.MessageDigest
 import java.util.HexFormat
 import kotlin.io.path.exists
@@ -253,7 +254,46 @@ private fun saveCheckpoint(
     train: Double,
     validation: Double,
 ) {
-    Files.createDirectories(output)
+    val destination = output.toAbsolutePath()
+    Files.createDirectories(destination.parent)
+    val workspace = Files.createTempDirectory(destination.parent, ".checkpoint-")
+    val candidate = workspace.resolve("candidate")
+    val previous = workspace.resolve("previous")
+    try {
+        Files.createDirectory(candidate)
+        writeCheckpoint(candidate, tokenizerFiles, config, model, epoch, train, validation)
+        if (Files.exists(destination)) {
+            Files.move(destination, previous, ATOMIC_MOVE)
+        }
+        try {
+            Files.move(candidate, destination, ATOMIC_MOVE)
+        } catch (error: Exception) {
+            if (Files.exists(previous)) {
+                try {
+                    Files.move(previous, destination, ATOMIC_MOVE)
+                } catch (rollback: Exception) {
+                    error.addSuppressed(rollback)
+                    throw IllegalStateException("Previous checkpoint is available at $previous", error)
+                }
+            }
+            throw error
+        }
+        previous.toFile().deleteRecursively()
+    } finally {
+        // Retain the backup if rollback itself failed.
+        if (!Files.exists(previous)) workspace.toFile().deleteRecursively()
+    }
+}
+
+private fun writeCheckpoint(
+    output: Path,
+    tokenizerFiles: Map<String, ByteArray>,
+    config: JsonObject,
+    model: Bert,
+    epoch: Int,
+    train: Double,
+    validation: Double,
+) {
     for ((name, contents) in tokenizerFiles) {
         Files.write(output.resolve(name), contents)
     }
@@ -285,7 +325,5 @@ private fun saveCheckpoint(
     output.resolve("training_metrics.json").writeText(metrics.toString() + "\n")
 }
 
-internal fun tokenizerFingerprint(path: Path): String = tokenizerFingerprint(Files.readAllBytes(path))
-
-private fun tokenizerFingerprint(contents: ByteArray): String =
+internal fun tokenizerFingerprint(contents: ByteArray): String =
     HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(contents))

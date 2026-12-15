@@ -43,11 +43,6 @@ internal class OnnxLogitModel
                 }
             }
 
-        init {
-            // ONNX tensors used here do not need DJL's PyTorch fallback.
-            System.setProperty("ai.djl.onnx.disable_alternative", "true")
-        }
-
         private val model =
             Criteria
                 .builder()
@@ -119,6 +114,7 @@ internal class PyTorchLogitModel(
             manager.use { throw error }
         }
 
+    @Synchronized
     override fun predict(
         ids: LongArray,
         mask: LongArray,
@@ -132,6 +128,7 @@ internal class PyTorchLogitModel(
         }
     }
 
+    @Synchronized
     override fun close() {
         manager.close()
     }

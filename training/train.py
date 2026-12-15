@@ -5,6 +5,7 @@ import hashlib
 import json
 import math
 import os
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
@@ -56,9 +57,9 @@ def prepare_dataset(args, tokenizer_path, output):
     )
 
 
-def read_prepared_dataset(path, tokenizer_path):
+def read_prepared_dataset(path, tokenizer_bytes):
     splits = {"train": [], "validation": []}
-    digest = hashlib.sha256(tokenizer_path.read_bytes()).hexdigest()
+    digest = hashlib.sha256(tokenizer_bytes).hexdigest()
     with path.open(encoding="utf-8") as source:
         header = json.loads(source.readline())
         if header["format"] != 1 or header["tokenizer_sha256"] != digest:
@@ -130,6 +131,37 @@ def run_epoch(model, loader, device, optimizer=None):
     return total_loss / total_words
 
 
+def save_checkpoint(output, model, tokenizer, tokenizer_bytes, metrics):
+    output.parent.mkdir(parents=True, exist_ok=True)
+    workspace = Path(tempfile.mkdtemp(dir=output.parent, prefix=".checkpoint-"))
+    candidate = workspace / "candidate"
+    previous = workspace / "previous"
+    try:
+        candidate.mkdir()
+        model.save_pretrained(candidate)
+        tokenizer.save_pretrained(candidate)
+        (candidate / "tokenizer.json").write_bytes(tokenizer_bytes)
+        (candidate / "training_metrics.json").write_text(
+            json.dumps(metrics, indent=2) + "\n", encoding="utf-8"
+        )
+        if output.exists():
+            output.rename(previous)
+        try:
+            candidate.rename(output)
+        except BaseException:
+            if previous.exists():
+                try:
+                    previous.rename(output)
+                except OSError as rollback_error:
+                    raise RuntimeError(f"Previous checkpoint is available at {previous}") from rollback_error
+            raise
+        if previous.exists():
+            shutil.rmtree(previous)
+    finally:
+        if not previous.exists():
+            shutil.rmtree(workspace)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group()
@@ -159,16 +191,17 @@ def main():
     if args.prepare_kotlin is not None:
         prepare_dataset(args, tokenizer_path, args.prepare_kotlin)
         return
+    tokenizer_bytes = tokenizer_path.read_bytes()
     if args.dataset is None:
         with tempfile.TemporaryDirectory(prefix="llmlingua-train-") as scratch:
             dataset = Path(scratch) / "meetingbank.jsonl"
             prepare_dataset(args, tokenizer_path, dataset)
-            train, validation = read_prepared_dataset(dataset, tokenizer_path)
+            train, validation = read_prepared_dataset(dataset, tokenizer_bytes)
     else:
-        train, validation = read_prepared_dataset(args.dataset, tokenizer_path)
+        train, validation = read_prepared_dataset(args.dataset, tokenizer_bytes)
 
     set_seed(args.seed)
-    tokenizer = load_checkpoint_tokenizer(args.base_model, tokenizer_path)
+    tokenizer = load_checkpoint_tokenizer(args.base_model, tokenizer_bytes)
     if not tokenizer.is_fast or tokenizer.num_special_tokens_to_add() != 2:
         parser.error("the base model must use a fast BERT tokenizer")
     tokenizer.padding_side = "right"
@@ -198,13 +231,11 @@ def main():
         val_loss = run_epoch(model, val_loader, device)
         print(f"Epoch {epoch}/{args.epochs}: train loss={train_loss:.6f}, validation loss={val_loss:.6f}", flush=True)
         if val_loss < best_loss:
-            best_loss = val_loss
-            model.save_pretrained(args.output_dir)
-            tokenizer.save_pretrained(args.output_dir)
-            (args.output_dir / "training_metrics.json").write_text(
-                json.dumps({"epoch": epoch, "train_loss": train_loss, "validation_loss": val_loss}, indent=2) + "\n",
-                encoding="utf-8",
+            save_checkpoint(
+                args.output_dir, model, tokenizer, tokenizer_bytes,
+                {"epoch": epoch, "train_loss": train_loss, "validation_loss": val_loss},
             )
+            best_loss = val_loss
 
 
 if __name__ == "__main__":

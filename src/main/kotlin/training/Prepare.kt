@@ -17,15 +17,20 @@ import org.apache.parquet.hadoop.example.GroupReadSupport
 import org.example.TextSpan
 import org.example.bertChunkRanges
 import org.example.bertWords
+import java.io.IOException
 import java.io.InputStream
 import java.net.URI
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
+import java.net.http.HttpTimeoutException
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardOpenOption
 import java.time.Duration
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 import kotlin.random.Random
 
@@ -68,12 +73,13 @@ fun main(args: Array<String>) {
             .shuffled(Random(options.seed))
     require(meetings.size >= 2) { "At least two meetings must remain after filtering" }
     val validationIds = meetings.take(maxOf(1, meetings.size / 5)).toSet()
+    val tokenizerBytes = Files.readAllBytes(tokenizerPath)
     HuggingFaceTokenizer
-        .newInstance(tokenizerPath, mapOf("truncation" to "false", "padding" to "false"))
+        .newInstance(tokenizerBytes.inputStream(), mapOf("truncation" to "false", "padding" to "false"))
         .use { tokenizer ->
             val empty = tokenizer.encode("")
             require(empty.tokens.contentEquals(arrayOf("[CLS]", "[SEP]"))) { "Expected an mBERT tokenizer with CLS and SEP boundaries" }
-            writeDataset(options.output, tokenizerPath, tokenizer, kept, validationIds)
+            writeDataset(options.output, tokenizerFingerprint(tokenizerBytes), tokenizer, kept, validationIds)
         }
 }
 
@@ -280,7 +286,7 @@ private fun labelsForWords(
 
 private fun writeDataset(
     output: Path,
-    tokenizerPath: Path,
+    tokenizerDigest: String,
     tokenizer: HuggingFaceTokenizer,
     chunks: List<AnnotatedChunk>,
     validationIds: Set<Int>,
@@ -294,7 +300,7 @@ private fun writeDataset(
             val header =
                 JsonObject().apply {
                     addProperty("format", 1)
-                    addProperty("tokenizer_sha256", tokenizerFingerprint(tokenizerPath))
+                    addProperty("tokenizer_sha256", tokenizerDigest)
                     addProperty("annotation", "OpenNLP English UD EWT 1.3.0")
                 }
             writer.appendLine(header.toString())
@@ -345,27 +351,56 @@ private fun writeDataset(
 private fun <T> withDownloadedDataset(read: (Path) -> T): T {
     val temporary = Files.createTempFile("meetingbank-", ".parquet")
     try {
-        val client =
-            HttpClient
-                .newBuilder()
-                .followRedirects(HttpClient.Redirect.NORMAL)
-                .connectTimeout(Duration.ofSeconds(30))
-                .build()
-        val request =
-            HttpRequest
-                .newBuilder(URI.create(DATASET_URL))
-                .timeout(Duration.ofMinutes(10))
-                .GET()
-                .build()
         println("Downloading public MeetingBank revision $DATASET_REVISION")
-        val response =
-            client.send(
-                request,
-                HttpResponse.BodyHandlers.ofFile(temporary, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING),
-            )
-        check(response.statusCode() == 200) { "MeetingBank download failed with HTTP ${response.statusCode()}" }
+        downloadDataset(URI.create(DATASET_URL), temporary, Duration.ofMinutes(10))
         return read(temporary)
     } finally {
         Files.deleteIfExists(temporary)
     }
+}
+
+internal fun downloadDataset(
+    uri: URI,
+    destination: Path,
+    timeout: Duration,
+) {
+    val deadline = System.nanoTime() + timeout.toNanos()
+    HttpClient
+        .newBuilder()
+        .followRedirects(HttpClient.Redirect.NORMAL)
+        .connectTimeout(Duration.ofSeconds(30))
+        .build()
+        .use { client ->
+            val request =
+                HttpRequest
+                    .newBuilder(uri)
+                    .timeout(timeout)
+                    .GET()
+                    .build()
+            val response = client.send(request, HttpResponse.BodyHandlers.ofInputStream())
+            response.body().use { body ->
+                check(response.statusCode() == 200) { "MeetingBank download failed with HTTP ${response.statusCode()}" }
+                Executors.newSingleThreadScheduledExecutor().use { timer ->
+                    val expired = AtomicBoolean()
+                    val cancellation =
+                        timer.schedule({
+                            expired.set(true)
+                            body.close()
+                        }, deadline - System.nanoTime(), TimeUnit.NANOSECONDS)
+                    try {
+                        Files.newOutputStream(destination, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING).use {
+                            body.transferTo(it)
+                        }
+                    } catch (error: IOException) {
+                        if (expired.get()) throw HttpTimeoutException("MeetingBank download exceeded $timeout").apply { initCause(error) }
+                        throw error
+                    } finally {
+                        cancellation.cancel(false)
+                    }
+                    if (expired.get() || System.nanoTime() >= deadline) {
+                        throw HttpTimeoutException("MeetingBank download exceeded $timeout")
+                    }
+                }
+            }
+        }
 }
