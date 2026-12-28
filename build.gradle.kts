@@ -29,7 +29,7 @@ dependencies {
     implementation("com.knuddels:jtokkit:1.1.0")
     implementation("com.google.code.gson:gson:2.13.1")
     runtimeOnly("ai.djl.pytorch:pytorch-engine:0.41.0")
-    add(preparationRuntime.name, "org.apache.opennlp:opennlp-tools:2.5.4")
+    add(preparationRuntime.name, "org.apache.opennlp:opennlp-tools:3.0.1")
     add(preparationRuntime.name, "org.apache.opennlp:opennlp-models-tokenizer-en:1.3.0")
     add(preparationRuntime.name, "org.apache.opennlp:opennlp-models-pos-en:1.3.0")
     add(preparationRuntime.name, "org.apache.opennlp:opennlp-models-lemmatizer-en:1.3.0")
