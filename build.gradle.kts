@@ -27,7 +27,7 @@ dependencies {
     implementation("ai.djl.onnxruntime:onnxruntime-engine:0.41.0")
     implementation("ai.djl.huggingface:tokenizers:0.41.0")
     implementation("com.knuddels:jtokkit:1.1.0")
-    implementation("com.google.code.gson:gson:2.13.1")
+    implementation("com.google.code.gson:gson:2.15.0")
     runtimeOnly("ai.djl.pytorch:pytorch-engine:0.41.0")
     add(preparationRuntime.name, "org.apache.opennlp:opennlp-tools:3.0.1")
     add(preparationRuntime.name, "org.apache.opennlp:opennlp-models-tokenizer-en:1.3.0")
