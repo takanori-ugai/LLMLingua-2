@@ -36,7 +36,7 @@ dependencies {
     add(preparationRuntime.name, "org.apache.parquet:parquet-hadoop:1.15.2")
     add(preparationRuntime.name, "org.apache.hadoop:hadoop-client-api:3.4.1")
     add(preparationRuntime.name, "org.apache.hadoop:hadoop-client-runtime:3.4.1")
-    add(preparationRuntime.name, "com.ibm.icu:icu4j:76.1")
+    add(preparationRuntime.name, "com.ibm.icu:icu4j:79.1")
     testImplementation(kotlin("test"))
 }
 
