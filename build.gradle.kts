@@ -35,7 +35,7 @@ dependencies {
     add(preparationRuntime.name, "org.apache.opennlp:opennlp-models-lemmatizer-en:1.3.0")
     add(preparationRuntime.name, "org.apache.parquet:parquet-hadoop:1.18.2")
     add(preparationRuntime.name, "org.apache.hadoop:hadoop-client-api:3.4.1")
-    add(preparationRuntime.name, "org.apache.hadoop:hadoop-client-runtime:3.4.1")
+    add(preparationRuntime.name, "org.apache.hadoop:hadoop-client-runtime:3.5.0")
     add(preparationRuntime.name, "com.ibm.icu:icu4j:79.1")
     testImplementation(kotlin("test"))
 }
